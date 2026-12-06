@@ -9,9 +9,8 @@ import requests
 
 from msedcl_parser import parse_msedcl_pdf, to_app_row
 from recommendations import add_recommendations
-from chat_assistant import make_tools, SYSTEM_PROMPT
-from projection import (project_series, backtest, make_projection_chart, method_summary,
-                        METHOD_LABEL)
+from msme_suite import render_suite, pack_entries, unpack_entries, SAVE_EDITOR_KEYS
+from access import UsageStore, parse_codes, check_login, ADMIN_LABEL
 
 NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", "contracted_kva",
             "power_factor", "total_current_charges", "fixed_charge", "demand_charge", "wheeling_charge",
@@ -429,7 +428,7 @@ def analyze(df, p, temp_fn=None):
             dmean = float(z["tod_d_units"].mean())
             lo_s, hi_s = dmean * shift * float(gap.min()) * 12, dmean * shift * float(gap.max()) * 12
             act("Move part of the evening load into daytime hours (zone D to zone C)",
-                f"Zone D units cost {float(gap.min()):.2f}" + (f" to {float(gap.max()):.2f}" if abs(float(gap.max()) - float(gap.min())) >= 0.005 else "") + " more per unit than zone C units "
+                f"Zone D units cost {float(gap.min()):.2f} to {float(gap.max()):.2f} more per unit than zone C units "
                 f"(including electricity duty), and evening hours carry {d_share:.0f}% of consumption.",
                 CHECK, "Medium", kind="annual", lo=lo_s, hi=hi_s,
                 note=f"assumes {p['tod_shift_pct']:.0f}% of evening units can move to 09:00 to 17:00")
@@ -662,13 +661,6 @@ def build_xlsx(res, ctx):
             b = res["breakdown"].copy()
             b["item"] = b["item"].map(LABEL)
             b.to_excel(xw, sheet_name="Cost breakdown", index=False)
-        pj, bt = ctx.get("projection"), ctx.get("backtest")
-        if pj is not None and len(pj):
-            x = pj.copy()
-            x["method"] = x["method"].map(METHOD_LABEL)
-            x.to_excel(xw, sheet_name="Projection", index=False)
-        if bt and bt.get("n_tests"):
-            bt["rows"].to_excel(xw, sheet_name="Projection back-test", index=False)
     return out.getvalue()
 
 
@@ -818,6 +810,7 @@ def build_pdf(res, ctx, summary, params):
         c.setFillColor(colors.HexColor("#777777"))
         c.drawString(2 * cm, 1.2 * cm, f"Bill-Based Energy Review | {ctx['client']}"
                      + (f" | {ctx['company']}" if ctx.get("company") else ""))
+        c.drawString(2 * cm, 0.8 * cm, "Indicative desk review - not a certified energy audit")
         c.drawRightString(A4[0] - 2 * cm, 1.2 * cm, f"Page {d.page}")
         c.restoreState()
 
@@ -966,44 +959,6 @@ def build_pdf(res, ctx, summary, params):
     else:
         S += [rec_head, P("No action stands out from the data supplied.")]
 
-    pj, bt = ctx.get("projection"), ctx.get("backtest")
-    if pj is not None and len(pj):
-        rng = lambda lo, hi: f"{lo:,.0f} to {hi:,.0f}"
-        rows = [[Paragraph(h, cellb) for h in ("Month", f"{unit} (mid)", f"{unit} range", f"Bill ({cur}, mid)",
-                                               f"Bill range ({cur})", "Basis")]]
-        for _, r in pj.iterrows():
-            has_c = pd.notna(r["bill_mid"])
-            rows.append([P(r["month"], cell), P(f"{r['units_mid']:,.0f}", cell),
-                         P(rng(r["units_low"], r["units_high"]), cell),
-                         P(f"{r['bill_mid']:,.0f}" if has_c else "-", cell),
-                         P(rng(r["bill_low"], r["bill_high"]) if has_c else "-", cell),
-                         P(METHOD_LABEL[r["method"]], cell)])
-        chg = ctx.get("change_pct") or 0
-        S += [Paragraph(f"Projection: next {len(pj)} month(s)", h2),
-              P("Calculated from the months in this review by a fixed rule, not by AI. Ranges show the spread "
-                "seen in the bills (or a stated band where history is short). Fixed and demand charges are held at "
-                "the latest bill and per-unit charges at the latest rates, so a tariff change, a fuel-adjustment "
-                "change or a new demand peak would move the figures." +
-                (f" An expected activity change of {chg:+g}% was applied." if chg else "")),
-              Spacer(1, 4), table(rows, [1.9 * cm, 2.1 * cm, 3.3 * cm, 2.6 * cm, 3.6 * cm, 3.5 * cm]), Spacer(1, 6),
-              pic(make_projection_chart(res, pj, unit))]
-        S += [Paragraph("How reliable is the projection?", h2)]
-        if bt and bt.get("n_tests"):
-            bd_ = bt["rows"]
-            brow = [[Paragraph(h, cellb) for h in ("Month tested", "Predicted", "Actual", "Error")]]
-            for _, r in bd_.iterrows():
-                brow.append([P(r["month"], cell), P(f"{r['predicted_units']:,.0f} {unit}", cell),
-                             P(f"{r['actual_units']:,.0f} {unit}", cell), P(f"{r['units_error_pct']:+.1f}%", cell)])
-            mb = bt["mape_bill"]
-            S += [P(f"Back-test result: {bt['grade']}. Average error {bt['mape_units']:.1f}% on {unit}"
-                    + (f" and {mb:.1f}% on the bill amount" if pd.notna(mb) else "") +
-                    f"; the actual month fell inside the projected range {bt['in_range_pct']:.0f}% of the time."),
-                  Spacer(1, 4), table(brow, [3.5 * cm, 4.5 * cm, 4.5 * cm, 3 * cm]), Spacer(1, 4),
-                  P(bt["note"], small)]
-        else:
-            S += [P((bt or {}).get("note", "Back-test not available.") +
-                    " Until then treat the projection as an indication only.")]
-
     det = [a for a in A if a.get("detail")]
     if det:
         S += [Paragraph("How each estimate was calculated", h2)]
@@ -1061,17 +1016,21 @@ def build_pdf(res, ctx, summary, params):
         notes.append("Tariff notes: " + ctx["tariff_notes"])
     S += [Paragraph("&bull; " + escape(n), body) for n in notes]
 
-    S += [Spacer(1, 10), P("Disclaimer: This is a bill-based desk review and not a certified energy audit. "
-                           "Items marked 'Needs verification' are indicators, not conclusions, and must be "
-                           "checked against the original bills and the current tariff order before any action "
-                           "is taken. Values were read from the bills by software (and AI where noted) and "
-                           "may contain errors.", small)]
+    S += [Spacer(1, 10), P("Disclaimer: " + DISCLAIMER, small)]
 
     buf = io.BytesIO()
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm, topMargin=1.8 * cm,
                       bottomMargin=1.8 * cm, title="Bill-Based Energy Review",
                       author=ctx["prepared_by"]).build(S, onFirstPage=footer, onLaterPages=footer)
     return buf.getvalue()
+
+
+DISCLAIMER = ("This is a bill-based desk review and not a certified energy audit. Savings, emissions, solar and "
+              "payback figures are indicative planning estimates built from the bills supplied and from factors the "
+              "preparer entered; they are not guarantees. Items marked 'Needs verification' are indicators, not "
+              "conclusions, and must be checked against the original bills, the current tariff order and, where "
+              "needed, a BEE-accredited energy auditor before any action or statutory filing. Values were read from "
+              "the bills by software (and AI where noted) and may contain errors.")
 
 
 # ------------------------------- the app ---------------------------------
@@ -1082,32 +1041,116 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(page_title="Energy Audit Dashboard", layout="wide")
-st.title("Energy Assistant for MSMEs")
+st.title("Energy Audit Dashboard")
+st.caption("Indicative bill-based review, not a certified energy audit. Check figures against the original bills.")
 st.session_state.setdefault("gen", 0)
 
 
-def check_password():
+def _secret(name, default=None):
     try:
-        real = st.secrets["APP_PASSWORD"]
+        return st.secrets[name]
     except Exception:
+        return default
+
+
+@st.cache_resource
+def usage_store():
+    return UsageStore()
+
+
+def check_login_screen():
+    """Per-customer access codes (ACCESS_CODES) and an optional admin APP_PASSWORD. Open if neither is set."""
+    admin_pw = _secret("APP_PASSWORD")
+    try:
+        codes = parse_codes(dict(st.secrets["ACCESS_CODES"]))
+    except Exception:
+        codes = {}
+    if not admin_pw and not codes:
+        st.session_state.setdefault("user", ADMIN_LABEL)
         return True
+    # a code removed from the secrets stops working at once, even for a session that is already open
     if st.session_state.get("authed"):
-        return True
-    pw = st.text_input("Password", type="password")
-    if pw:
-        if pw == real:
-            st.session_state["authed"] = True
+        user = st.session_state.get("user")
+        if user == ADMIN_LABEL or user in {lab for lab, _ in codes.values()}:
+            return True
+        st.session_state.clear()
+        st.error("Your access has ended. Please contact your auditor.")
+        return False
+    entered = st.text_input("Access code or password", type="password")
+    if entered:
+        ok, label, msg = check_login(entered, admin_pw, codes)
+        if ok:
+            st.session_state["authed"], st.session_state["user"] = True, label
             st.rerun()
         else:
-            st.error("Wrong password.")
+            st.error(msg)
     return False
 
 
-if not check_password():
+if not check_login_screen():
     st.stop()
+
+USER = st.session_state.get("user", ADMIN_LABEL)
+try:
+    AI_LIMIT = int(_secret("DAILY_AI_LIMIT", 30))
+except (TypeError, ValueError):
+    AI_LIMIT = 30
+
+
+class AICapReached(Exception):
+    pass
+
+
+def ai_left():
+    """AI calls left today for this user, or None when unlimited."""
+    return usage_store().remaining(USER, AI_LIMIT)
+
+
+def ai_spend():
+    """Call right before each real Gemini request. Raises AICapReached when today's allowance is used up."""
+    left = ai_left()
+    if left is not None and left <= 0:
+        raise AICapReached(f"Today's AI limit ({AI_LIMIT} requests) is used up. It resets tomorrow; "
+                           "the rest of the app still works without AI.")
+    usage_store().add(USER)
+
+
+with st.sidebar:
+    st.caption(f"Signed in: {USER}" if USER != ADMIN_LABEL else "Signed in: admin")
+    left = ai_left()
+    st.caption("AI requests today: unlimited" if left is None else f"AI requests left today: {left} of {AI_LIMIT}")
+    st.markdown("**Save or reopen your work**")
+    st.caption("Download your bill table and everything you typed into the tools, then upload the file on "
+               "another day to continue.")
+    save_slot = st.empty()
+    up = st.file_uploader("Reopen saved entries", type="json", key="entries_upload")
+    if up is not None:
+        sig = (up.name, up.size)
+        if st.session_state.get("entries_sig") != sig:
+            try:
+                tabs_, scal_ = unpack_entries(up.getvalue().decode("utf-8", errors="replace"))
+                for k in SAVE_EDITOR_KEYS:          # drop old editor edits so the loaded tables show cleanly
+                    st.session_state.pop(k, None)
+                for k, v in tabs_.items():
+                    st.session_state[k] = v
+                for k, v in scal_.items():
+                    st.session_state[k] = v
+                st.session_state["edited_bills"] = None
+                if "base" in tabs_:
+                    st.session_state["gen"] += 1
+                st.session_state["entries_sig"] = sig
+                st.success(f"Reopened {len(tabs_)} table(s). Open the Audit tab.")
+            except ValueError as e:
+                st.session_state["entries_sig"] = sig
+                st.error(str(e))
 
 
 def gemini_client():
+    left = ai_left()
+    if left is not None and left <= 0:
+        st.error(f"Today's AI limit ({AI_LIMIT} requests) is used up. It resets tomorrow; "
+                 "the rest of the app still works without AI.")
+        return None
     try:
         return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
     except Exception:
@@ -1121,6 +1164,7 @@ def is_quota_error(e):
 
 
 def _gemini_json(client, name, data, prompt):
+    ai_spend()
     n = name.lower()
     mime = "application/pdf" if n.endswith(".pdf") else ("image/png" if n.endswith(".png") else "image/jpeg")
     r = client.models.generate_content(
@@ -1203,11 +1247,6 @@ def show_audit(df):
         contact = st.text_input("Contact details (optional)")
         logo_file = st.file_uploader("Logo (optional)", type=["png", "jpg", "jpeg"], key="logo")
         polish = st.checkbox("Polish the executive summary with AI (numbers are checked)", value=False)
-        horizon = st.slider("Projection horizon (months)", 1, 12, 6,
-                            help="How many months after the latest bill to project in the report.")
-        proj_change = st.number_input("Expected change in activity vs recent months (%)", min_value=-50.0,
-                                      max_value=100.0, value=0.0, step=5.0,
-                                      help="For example +15 if production will rise 15%. 0 = same as recent months.")
 
     params = {"energy_rate": energy_rate, "demand_rate": demand_rate, "min_pct": min_pct,
               "use_weather": use_weather, "lat": lat, "lon": lon, "pf_target": pf_target,
@@ -1221,7 +1260,6 @@ def show_audit(df):
         return
     res = extend(res, df, params)
     res = add_recommendations(res, df, params)
-    st.session_state["last_res"] = res
     params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct")}}
     for w in res["warnings"]:
         st.warning(w)
@@ -1258,23 +1296,13 @@ def show_audit(df):
         mark = "✅ Confirmed" if tag == OK else "⚠️ Verify"
         st.write(f"**{mark}:** {text}")
 
-    proj = project_series(res, horizon, proj_change)
-    bt = backtest(res)
-    st.subheader(f"Projection: next {horizon} month(s)")
-    st.caption("Calculated by code from your bills, not by AI. " + method_summary(proj) + ".")
-    if len(proj):
-        st.line_chart(proj.set_index("month")[["units_low", "units_mid", "units_high"]])
-        show = proj[["month", "units_mid", "units_low", "units_high", "bill_mid", "bill_low", "bill_high"]].round(0)
-        st.dataframe(show, hide_index=True)
-    if bt["n_tests"]:
-        st.metric("Back-test: average error on past months", f"{bt['mape_units']:.1f}%", bt["grade"],
-                  delta_color="off")
-        st.caption(bt["note"])
-    else:
-        st.caption(bt["note"])
+    st.divider()
+    st.subheader("MSME tools")
+    render_suite(res)
 
     st.divider()
     st.subheader("Final report")
+    st.caption("Disclaimer: " + DISCLAIMER)
     costs = {}
     if res["actions"]:
         with st.expander("Estimated cost of each action (optional, gives payback in the report)"):
@@ -1290,13 +1318,13 @@ def show_audit(df):
                    "currency": re.sub(r"\d", "", currency).strip() or "Rs",
                    "tariff_notes": tariff_notes.strip(), "costs": costs,
                    "company": company.strip(), "contact": contact.strip(),
-                   "logo": logo_file.getvalue() if logo_file is not None else None,
-                   "projection": proj, "backtest": bt, "horizon": horizon, "change_pct": proj_change}
+                   "logo": logo_file.getvalue() if logo_file is not None else None}
             summary = build_summary(res, ctx)
             if polish:
                 client = gemini_client()
                 if client:
                     try:
+                        ai_spend()
                         acts = "\n".join(f"- {a['title']}: {a['why']} Saving: {fmt_saving(a, ctx['currency'])}"
                                          for a in res["actions"][:3])
                         summary = polish_summary(client, summary, acts)
@@ -1336,6 +1364,7 @@ def show_audit(df):
                       "Do not invent numbers.\n\n" + "\n".join(lines) +
                       "\n\nTariff notes: " + (tariff_notes or "none"))
             try:
+                ai_spend()
                 with st.spinner("Writing report..."):
                     r = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
                 st.write(r.text)
@@ -1343,58 +1372,7 @@ def show_audit(df):
                 st.error("Gemini quota used up. Try again later." if is_quota_error(e) else f"AI notes failed: {e}")
 
 
-
-STARTERS = ["Where is my bill money going?", "What are my top 3 savings actions?",
-            "Does CBAM affect me as an exporter?", "Is my plant under CCTS?"]
-
-
-def chat_turn(client, history, text):
-    """One user turn. Gemini calls the tools itself (automatic function calling) and answers in words."""
-    tools = make_tools(lambda: st.session_state.get("last_res"))
-    contents = [types.Content(role=m["role"], parts=[types.Part.from_text(text=m["text"])]) for m in history]
-    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
-    r = client.models.generate_content(
-        model=GEMINI_MODEL, contents=contents,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, tools=tools, temperature=0.2))
-    return (r.text or "").strip() or "I could not produce an answer. Please rephrase the question."
-
-
-def render_chat():
-    st.session_state.setdefault("chat", [])
-    if st.session_state.get("last_res") is None:
-        st.info("Bills are not loaded yet, so I can answer rule questions (CBAM, CCTS, BRSR, ZED) but not "
-                "questions about your own consumption. Upload bills in 'Read bills', then open 'Audit' once.")
-    for m in st.session_state["chat"]:
-        with st.chat_message("assistant" if m["role"] == "model" else "user"):
-            st.markdown(m["text"])
-    picked = None
-    if not st.session_state["chat"]:
-        st.caption("Try one of these:")
-        for q in STARTERS:
-            if st.button(q, key="starter_" + q):
-                picked = q
-    typed = st.chat_input("Ask about your bills, savings, carbon or compliance")
-    text = typed or picked
-    if not text:
-        return
-    with st.chat_message("user"):
-        st.markdown(text)
-    client = gemini_client()
-    if client is None:
-        return
-    with st.chat_message("assistant"):
-        try:
-            with st.spinner("Thinking..."):
-                ans = chat_turn(client, st.session_state["chat"][-20:], text)
-        except Exception as e:
-            ans = ("The AI quota is used up. Try again in a few minutes." if is_quota_error(e)
-                   else f"Something went wrong: {e}")
-        st.markdown(ans)
-    st.session_state["chat"] += [{"role": "user", "text": text}, {"role": "model", "text": ans}]
-    st.rerun()
-
-
-tab_chat, tab1, tab2 = st.tabs(["Chat", "1. Read bills", "2. Audit"])
+tab1, tab2 = st.tabs(["1. Read bills", "2. Audit"])
 
 with tab1:
     st.caption("Upload bill PDFs or photos. MSEDCL PDFs are read directly with no AI call; anything else "
@@ -1475,6 +1453,7 @@ with tab1:
         st.subheader("Check these numbers against the bills")
         st.caption("Double-click a cell to fix it. You can add or delete rows.")
         edited = st.data_editor(base, num_rows="dynamic", key=f"editor{st.session_state['gen']}")
+        st.session_state["edited_bills"] = edited
         try:
             audit_df = to_audit(edited)
             st.session_state["audit_df"] = audit_df
@@ -1496,5 +1475,6 @@ with tab2:
     else:
         show_audit(audit_df)
 
-with tab_chat:
-    render_chat()
+with save_slot:
+    st.download_button("Download my entries", pack_entries(st.session_state),
+                       f"my_entries_{date.today():%Y%m%d}.json", "application/json")
