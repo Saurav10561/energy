@@ -316,6 +316,27 @@ st.title("Energy Audit Dashboard")
 st.session_state.setdefault("gen", 0)
 
 
+def check_password():
+    try:
+        real = st.secrets["APP_PASSWORD"]
+    except Exception:
+        return True
+    if st.session_state.get("authed"):
+        return True
+    pw = st.text_input("Password", type="password")
+    if pw:
+        if pw == real:
+            st.session_state["authed"] = True
+            st.rerun()
+        else:
+            st.error("Wrong password.")
+    return False
+
+
+if not check_password():
+    st.stop()
+
+
 def gemini_client():
     try:
         return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
