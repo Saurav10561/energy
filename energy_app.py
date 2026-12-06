@@ -429,7 +429,7 @@ def analyze(df, p, temp_fn=None):
             dmean = float(z["tod_d_units"].mean())
             lo_s, hi_s = dmean * shift * float(gap.min()) * 12, dmean * shift * float(gap.max()) * 12
             act("Move part of the evening load into daytime hours (zone D to zone C)",
-                f"Zone D units cost {float(gap.min()):.2f} to {float(gap.max()):.2f} more per unit than zone C units "
+                f"Zone D units cost {float(gap.min()):.2f}" + (f" to {float(gap.max()):.2f}" if abs(float(gap.max()) - float(gap.min())) >= 0.005 else "") + " more per unit than zone C units "
                 f"(including electricity duty), and evening hours carry {d_share:.0f}% of consumption.",
                 CHECK, "Medium", kind="annual", lo=lo_s, hi=hi_s,
                 note=f"assumes {p['tod_shift_pct']:.0f}% of evening units can move to 09:00 to 17:00")
