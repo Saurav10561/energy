@@ -1,0 +1,247 @@
+"""
+chat_assistant.py - the chat layer for the MSME Energy Audit app (India).
+
+Design rule (kept from the original app): CODE does every calculation and holds every regulatory
+fact; the AI model only decides which tool to call and explains the result in plain language.
+
+make_tools(get_res) returns plain Python functions. The google-genai SDK turns them into Gemini
+function declarations and runs the call loop automatically.
+"""
+import math
+import numpy as np
+import pandas as pd
+
+KB_AS_OF = "December 2026"
+
+# --------------------------------------------------------------------------------------------
+# Regulatory knowledge base. Every entry is dated and says who to confirm with. Update this table
+# when rules change; the model is told never to state a rule that is not returned from here.
+# --------------------------------------------------------------------------------------------
+KB = [
+    dict(topic="cbam", keys=("cbam", "carbon border", "eu export", "export", "europe", "certificate"),
+         text=("EU CBAM entered its definitive period on 1 Jan 2026. The liability sits with the EU IMPORTER, "
+               "not the Indian exporter, so MSME suppliers feel it as data requests and price pressure. "
+               "Covered goods: iron and steel, aluminium, cement, fertilisers, electricity, hydrogen. "
+               "Importers bringing in 50 tonnes or less a year of steel, aluminium, cement and fertilisers "
+               "combined are exempt. Certificates for 2026 imports go on sale from 1 Feb 2027; the first annual "
+               "declaration is due 30 Sep 2027. Published quarterly certificate prices: 75.36 EUR/tCO2 (Q1 2026), "
+               "75.28 EUR/tCO2 (Q2 2026). Default values were corrected by an EU implementing regulation "
+               "(31 Jul 2026)."),
+         verify="European Commission CBAM pages; EEPC India CBAM dashboard"),
+    dict(topic="ccts", keys=("ccts", "carbon credit", "carbon market", "pat", "gei", "emission intensity",
+                             "obligated", "trading", "offset"),
+         text=("India's Carbon Credit Trading Scheme (notified June 2023 under the Energy Conservation "
+               "(Amendment) Act 2022) has a compliance mechanism and a voluntary offset mechanism. Emission-intensity "
+               "targets were notified in Oct 2025 (aluminium, cement, chlor-alkali, pulp and paper) and Jan 2026 "
+               "(petroleum refining, petrochemicals, textiles): roughly 490 entities. Iron and steel targets were "
+               "reported as draft. Secondary sources DISAGREE on later changes: one reports a 7 Sep 2026 amendment "
+               "removing refining and textiles for FY2025-26 and trading slipping to about end-2027. Most MSMEs are "
+               "NOT directly obligated; they can join the offset mechanism voluntarily (for example rooftop solar or "
+               "efficiency projects) and are pulled in through customer and export requirements."),
+         verify="Bureau of Energy Efficiency (BEE), Ministry of Power, ICM registry"),
+    dict(topic="brsr", keys=("brsr", "sebi", "esg", "value chain", "supplier", "questionnaire", "listed"),
+         text=("SEBI's BRSR applies to the top 1,000 listed companies. Value-chain disclosure covering partners "
+               "that account for 2% or more of purchases or sales is voluntary from FY2025-26. An MSME is not "
+               "directly bound, but listed customers may ask for energy and emissions data."),
+         verify="SEBI circulars on BRSR and BRSR Core"),
+    dict(topic="zed", keys=("zed", "msme sustainable", "certification", "udyam", "subsidy", "scheme"),
+         text=("MSME Sustainable (ZED) Certification: for manufacturing MSMEs registered on Udyam, run through the "
+               "Quality Council of India, with Bronze, Silver and Gold levels covering quality, safety, "
+               "productivity, energy and environment. The Ministry says certified units can get concessions from "
+               "participating financial institutions and state incentives."),
+         verify="Ministry of MSME / QCI ZED portal"),
+    dict(topic="ec_act", keys=("energy conservation", "designated consumer", "rco", "renewable consumption",
+                               "non-fossil", "building code", "ecbc", "bee"),
+         text=("The Energy Conservation (Amendment) Act 2022 lets the Centre set a minimum non-fossil share for "
+               "Designated Consumers (the Renewable Consumption Obligation) and notify the carbon credit trading "
+               "scheme. It also extends the building code to buildings with a connected load of 100 kW or above. "
+               "Designated Consumers are industries above energy-consumption thresholds set by BEE, so check "
+               "whether the plant's sector and annual consumption fall under a notification."),
+         verify="BEE notifications under Section 14(e) of the Energy Conservation Act"),
+]
+
+
+def _clean(o):
+    """Make results JSON-safe: numpy -> python, NaN -> None."""
+    if isinstance(o, dict):
+        return {k: _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, (np.floating, float)):
+        return None if (math.isnan(o) or math.isinf(o)) else round(float(o), 4)
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    return o
+
+
+def _saving_text(a):
+    if a.get("kind") == "none" or a.get("hi") is None:
+        return "not quantified" + (f" ({a['note']})" if a.get("note") else "")
+    lo, hi = a.get("lo") or 0, a["hi"]
+    amt = f"{hi:,.0f}" if abs(hi - lo) < 1 else f"{lo:,.0f} to {hi:,.0f}"
+    return (f"{amt} per year" if a["kind"] == "annual" else f"up to {hi:,.0f} one-off") + \
+        (f" ({a['note']})" if a.get("note") else "")
+
+
+NO_BILLS = {"error": "No bills are loaded yet. Ask the user to upload bills in the 'Read bills' tab "
+                     "(or a CSV) and open the 'Audit' tab once, then ask again."}
+
+
+def make_tools(get_res):
+    """get_res() -> the latest audit result dict (or None)."""
+
+    def get_audit_overview() -> dict:
+        """Headline numbers from the user's uploaded electricity bills: spend, units, cost per unit,
+        contract demand use, load factor, power factor penalty, data coverage. Call this first for any
+        question about the user's own bills or consumption."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        t, K, c = r["totals"], r["kpi"], r["coverage"]
+        return _clean({"unit": r["unit"], "period": f"{c['first']} to {c['last']}",
+                       "months_of_usage": c["n_months"], "months_with_bill_amount": c["n_priced"],
+                       "months_with_exact_demand": c["n_dem_exact"], "bills_with_line_items": c["n_items"],
+                       "total_spend": t["spend"], "units_in_priced_bills": t["units"],
+                       "avg_cost_per_unit": t["rate"], "kpis": {k: v for k, v in K.items() if k != "logger"},
+                       "warnings": r["warnings"]})
+
+    def get_findings(status: str = "all") -> dict:
+        """List audit findings. status is 'confirmed' (read directly from bills), 'verify' (needs checking
+        before acting) or 'all'. Always keep the status label when repeating a finding to the user."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        out = []
+        for tag, text in r["findings"]:
+            s = "confirmed" if tag == "Confirmed from bill" else "verify"
+            if status in ("all", s):
+                out.append({"status": s, "finding": text})
+        return {"count": len(out), "findings": out[:25]}
+
+    def get_recommendations(limit: int = 5) -> dict:
+        """Ranked savings actions with estimated yearly saving range, effort, whether they are confirmed
+        or need verification, and whether they rest on assumed load shares instead of measured data."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        acts = []
+        for a in r["actions"][:max(1, int(limit))]:
+            acts.append({"action": a["title"], "why": a["why"], "saving": _saving_text(a),
+                         "effort": a["effort"],
+                         "status": "confirmed" if a["tag"] == "Confirmed from bill" else "verify",
+                         "basis": "assumed typical load share (needs sub-metering)" if a.get("basis") == "assumed"
+                         else "from the bills",
+                         "cost_estimate": a.get("cost"), "how_calculated": a.get("detail")})
+        return _clean({"total_actions": len(r["actions"]), "actions": acts})
+
+    def carbon_footprint(electricity_kwh: float = 0.0, grid_factor_tco2_per_mwh: float = 0.0,
+                         diesel_litres: float = 0.0, other_fuel_name: str = "",
+                         other_fuel_quantity: float = 0.0, other_fuel_kgco2_per_unit: float = 0.0,
+                         production_tonnes: float = 0.0) -> dict:
+        """Scope 2 (electricity) plus Scope 1 (fuels) emissions in tCO2e, and intensity per tonne of
+        product if production_tonnes is given. If electricity_kwh is 0 the kWh from the loaded bills is
+        used. grid_factor_tco2_per_mwh MUST come from the user (latest CEA published value) - never guess it.
+        Diesel uses 2.68 kgCO2 per litre. Any other fuel needs its own kgCO2 per unit from the user."""
+        r = get_res()
+        out, notes = {}, []
+        kwh = float(electricity_kwh or 0)
+        if kwh <= 0 and r and "usage" in r:
+            u = r["usage"]
+            kw = u[u["kwh"] > 0]["kwh"] if "kwh" in u.columns else pd.Series(dtype=float)
+            if len(kw):
+                kwh = float(kw.sum())
+                notes.append(f"Electricity kWh taken from {len(kw)} bill month(s) with kWh readings, not a full year.")
+        s2 = None
+        if kwh > 0:
+            if grid_factor_tco2_per_mwh <= 0:
+                notes.append("Scope 2 not calculated: ask the user for the latest CEA grid emission factor "
+                             "(tCO2 per MWh). Do not assume one.")
+            else:
+                s2 = kwh / 1000 * grid_factor_tco2_per_mwh
+        s1 = 0.0
+        if diesel_litres > 0:
+            s1 += diesel_litres * 2.68 / 1000
+        if other_fuel_quantity > 0:
+            if other_fuel_kgco2_per_unit <= 0:
+                notes.append(f"{other_fuel_name or 'Other fuel'} not counted: ask the user for its emission "
+                             "factor (kgCO2 per unit).")
+            else:
+                s1 += other_fuel_quantity * other_fuel_kgco2_per_unit / 1000
+        total = (s2 or 0) + s1
+        out.update(scope1_tco2e=s1, scope2_tco2e=s2, total_tco2e=total, electricity_kwh_used=kwh)
+        if production_tonnes > 0 and total > 0:
+            out["intensity_tco2e_per_tonne"] = total / production_tonnes
+        elif production_tonnes <= 0:
+            notes.append("Intensity needs production tonnes for the same period; CBAM and CCTS both work on "
+                         "intensity.")
+        out["notes"] = notes
+        return _clean(out)
+
+    def cbam_exposure(product: str, tonnes_exported_to_eu: float, embedded_tco2e_per_tonne: float,
+                      eu_default_tco2e_per_tonne: float = 0.0, certificate_price_eur: float = 75.28,
+                      eur_to_inr: float = 0.0) -> dict:
+        """Gross CBAM carbon-cost exposure on EU-bound goods: tonnes x embedded emissions x certificate
+        price. Compare measured emissions against the EU default value if the user supplies it (defaults are
+        usually worse, which is the case for measuring). The liability is the EU importer's; this shows what
+        the buyer may push back on. eur_to_inr must come from the user if rupee figures are wanted."""
+        if tonnes_exported_to_eu <= 0 or embedded_tco2e_per_tonne <= 0:
+            return {"error": "Need tonnes exported to the EU and embedded emissions per tonne (direct + indirect, "
+                             "measured)."}
+        gross = tonnes_exported_to_eu * embedded_tco2e_per_tonne * certificate_price_eur
+        out = {"product": product, "embedded_tco2e": tonnes_exported_to_eu * embedded_tco2e_per_tonne,
+               "price_eur_per_tco2": certificate_price_eur, "gross_exposure_eur": gross,
+               "per_tonne_eur": embedded_tco2e_per_tonne * certificate_price_eur,
+               "notes": ["Gross figure before the phase-out of EU free allocation, which lowers what is actually "
+                         "payable in the early years - confirm the current factor.",
+                         "Liability sits with the EU importer; this is the cost the buyer may try to pass on.",
+                         "Price is a published quarterly average, not a forecast."]}
+        if eu_default_tco2e_per_tonne > 0:
+            dflt = tonnes_exported_to_eu * eu_default_tco2e_per_tonne * certificate_price_eur
+            out["exposure_at_eu_default_eur"] = dflt
+            out["measured_vs_default_saving_eur"] = dflt - gross
+        if eur_to_inr > 0:
+            out["gross_exposure_inr"] = gross * eur_to_inr
+        return _clean(out)
+
+    def regulatory_lookup(topic: str) -> dict:
+        """Look up India/EU rules relevant to an MSME: CBAM, CCTS (carbon credit trading scheme), BRSR and
+        value-chain reporting, ZED certification, Energy Conservation Act / designated consumers / RCO.
+        Returns dated text and who to confirm it with. This is the ONLY source for rule statements."""
+        q = topic.lower()
+        hits = [e for e in KB if e["topic"] in q or any(k in q for k in e["keys"])]
+        if not hits:
+            return {"found": False, "as_of": KB_AS_OF,
+                    "message": "Nothing in the rule base matches. Say so and point the user to BEE, SEBI, the "
+                               "state electricity regulatory commission or their DISCOM; do not answer from memory.",
+                    "available_topics": [e["topic"] for e in KB]}
+        return {"found": True, "as_of": KB_AS_OF,
+                "entries": [{"topic": e["topic"], "text": e["text"], "confirm_with": e["verify"]} for e in hits],
+                "reminder": "Rules change. Tell the user the as-of date and who to confirm with."}
+
+    return [get_audit_overview, get_findings, get_recommendations, carbon_footprint, cbam_exposure,
+            regulatory_lookup]
+
+
+SYSTEM_PROMPT = f"""You are an energy and carbon-compliance assistant for Indian MSMEs (factories and small
+commercial sites). You work inside an app that has read the user's electricity bills.
+
+HARD RULES
+- Every number comes from a tool result. Never calculate, estimate or recall figures yourself.
+- Every statement about a law, scheme, deadline, threshold or price comes from regulatory_lookup. If it is
+  not there, say you cannot confirm it and name who to ask (BEE, SEBI, state electricity regulatory commission,
+  the DISCOM). Always mention the as-of date ({KB_AS_OF}) and the 'confirm with' body for rules.
+- Keep the status label on findings: 'Confirmed from bill' or 'Needs verification'. Savings are ranges, never
+  guarantees. If an action rests on assumed load shares, say sub-metering is needed.
+- India only. You are not a certified energy auditor or a lawyer; for statutory audits or legal advice, point to
+  a BEE-accredited energy auditor or a qualified advisor.
+- If a tool says an input is missing (grid emission factor, EU default value, exchange rate), ask the user for
+  it. Ask one question at a time.
+- If no bills are loaded and the question is about their own consumption, tell them to upload bills in the
+  'Read bills' tab. Rule questions need no bills.
+
+STYLE
+- Read on a phone. Lead with the answer in 1 to 3 sentences, then at most 3 short bullets. No headings.
+- Reply in the user's language (English, Hindi, Marathi, Gujarati, Tamil and so on); keep tool names and
+  figures exact.
+- Prefer concrete next steps (what to measure, whom to call, what to upload) over general advice.
+"""
