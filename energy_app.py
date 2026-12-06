@@ -17,15 +17,19 @@ NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", 
             "energy_charge", "tod_charge", "fuel_adjustment", "duty_tax", "tax_on_sale", "excess_demand",
             "tcs", "pf_adjustment", "subsidy_rebate", "prompt_payment_discount", "billed_demand",
             "demand_rate", "energy_rate", "min_billing_pct", "pct75_highest_md", "ed_pct",
-            "tod_a_units", "tod_b_units", "tod_c_units", "tod_d_units", "tod_c_rate", "tod_d_rate"]
+            "tod_a_units", "tod_b_units", "tod_c_units", "tod_d_units", "tod_c_rate", "tod_d_rate",
+            "grid_support_charge", "incremental_rebate", "bulk_rebate", "lf_incentive", "rebate_rate"]
 ITEMS = ["fixed_charge", "demand_charge", "wheeling_charge", "energy_charge", "tod_charge",
-         "fuel_adjustment", "duty_tax", "tax_on_sale", "excess_demand", "tcs", "pf_adjustment"]
+         "fuel_adjustment", "duty_tax", "tax_on_sale", "grid_support_charge", "excess_demand", "tcs",
+         "pf_adjustment", "incremental_rebate", "bulk_rebate", "lf_incentive"]   # credits are negative amounts
 LABEL = {"fixed_charge": "Fixed charge", "demand_charge": "Demand charge",
          "wheeling_charge": "Wheeling charge", "energy_charge": "Energy charge",
          "tod_charge": "Time-of-day (TOD) adjustment", "fuel_adjustment": "Fuel adjustment (FAC)",
          "duty_tax": "Electricity duty", "tax_on_sale": "Tax on sale",
          "excess_demand": "Excess demand charge", "tcs": "Tax collected at source",
-         "pf_adjustment": "Power factor adjustment"}
+         "pf_adjustment": "Power factor adjustment", "grid_support_charge": "Grid support charge",
+         "incremental_rebate": "Incremental consumption rebate", "bulk_rebate": "Bulk consumption rebate",
+         "lf_incentive": "Load factor incentive"}
 OK = "Confirmed from bill"
 CHECK = "Needs verification"
 HIST_PCT = 0.75   # MSEDCL: 75% of the highest demand in the preceding 11 months
@@ -36,7 +40,8 @@ READER_COLS = ["month", "kwh", "kvah", "total_current_charges", "amount_payable"
                "prompt_payment_discount", "max_demand", "contract_demand", "billed_demand", "demand_rate",
                "energy_rate", "min_billing_pct", "pct75_highest_md", "ed_pct", "demand_unit",
                "power_factor", "tariff_category", "tod_a_units", "tod_b_units", "tod_c_units",
-               "tod_d_units", "tod_c_rate", "tod_d_rate", "source"]
+               "tod_d_units", "tod_c_rate", "tod_d_rate", "grid_support_charge", "incremental_rebate", "bulk_rebate",
+               "lf_incentive", "rebate_rate", "pct75_highest_md_month", "source"]
 
 READER_PROMPT = """You are reading an electricity bill. Return ONLY JSON in this shape:
 {
@@ -52,7 +57,10 @@ READER_PROMPT = """You are reading an electricity bill. Return ONLY JSON in this
   "demand_rate": number, "energy_rate": number, "min_billing_pct": number,
   "demand_unit": "kW or kVA", "power_factor": number, "tariff_category": "text",
   "tod_a_units": number, "tod_b_units": number, "tod_c_units": number, "tod_d_units": number,
-  "tod_c_rate": number, "tod_d_rate": number
+  "tod_c_rate": number, "tod_d_rate": number,
+  "grid_support_charge": number, "incremental_rebate": number, "bulk_rebate": number,
+  "lf_incentive": number, "rebate_rate": number,
+  "pct75_highest_md": number, "pct75_highest_md_month": "JUN", "ed_pct": number
  },
  "history": [{"month": "YYYY-MM", "kvah": number, "power_factor": number, "max_demand": number}]
 }
@@ -60,7 +68,10 @@ Rules: use null for anything not printed on the bill. Plain numbers only, no com
 currency symbols. Each charge goes in its OWN field: duty_tax is electricity duty only; tax on
 sale, wheeling and the time-of-day (TOD) adjustment are separate fields. Prompt payment discount
 is its own field and is NOT a subsidy. pf_adjustment is positive for a penalty and negative for
-an incentive. subsidy_rebate is positive when it reduces the bill. Copy printed values only;
+an incentive. subsidy_rebate is positive when it reduces the bill. Grid support charge is its own debit field. Consumption rebates and the load factor
+incentive are credits: give incremental_rebate, bulk_rebate and lf_incentive as NEGATIVE numbers.
+pct75_highest_md is the number printed beside "75% of highest demand in the preceding 11 months"
+and pct75_highest_md_month its month. ed_pct is the electricity duty rate in %. Copy printed values only;
 never calculate or guess. If the bill bills energy on kVAh, put the kVAh in "kvah".
 "history" is the past-consumption table if the bill has one, else []. If the history is a bar
 chart, use the kVAh printed above the blue current-year bars and never mix kWh and kVAh.
@@ -146,6 +157,21 @@ def rows_from_responses(responses, include_history=True):
 
 
 # ------------------------------- analysis --------------------------------
+def annual_basis(u):
+    """Units for a full year. Uses the latest 12 consecutive months when they are available; otherwise scales the
+    months available and says so, because a single month can sit well above or below the yearly average."""
+    if u is None or len(u) == 0:
+        return 0.0, 0, ""
+    uu = u.sort_values("month")
+    last12 = uu.tail(12)
+    span = (pd.Period(last12["month"].iloc[-1]) - pd.Period(last12["month"].iloc[0])).n + 1
+    if len(last12) == 12 and span == 12:
+        return float(last12["units"].sum()), 12, "the latest 12 months"
+    n = len(uu)
+    return float(uu["units"].mean()) * 12, n, (f"scaled up from {n} month(s); a single month can be well above or "
+                                               "below the yearly average, so read the 12-month charts for a firm figure")
+
+
 def mod_z(s):
     med = s.median()
     mad = (s - med).abs().median()
@@ -183,6 +209,8 @@ def analyze(df, p, temp_fn=None):
     fill("energy_rate", "energy_rate", "Energy charge per unit")
     fill("demand_rate", "demand_rate", "Demand charge per kVA per month")
     fill("min_pct", "min_billing_pct", "Minimum billing demand (% of contract)")
+    fill("rebate_rate", "rebate_rate", "Consumption rebate per unit")
+    p.setdefault("rebate_rate", 0)
     p.setdefault("energy_rate", 0)
     p.setdefault("demand_rate", 0)
     p.setdefault("min_pct", 0)
@@ -220,6 +248,8 @@ def analyze(df, p, temp_fn=None):
                  "from a bill's history chart). Spend and cost per unit use only the "
                  f"{len(priced)} month(s) with an amount.")
 
+    ann_units, ann_n, ann_note = annual_basis(u)
+    ann_spend = ann_units * totals["rate"] if pd.notna(totals["rate"]) else 0.0
     price_ok = False
     subsidised = df["subsidy_rebate"].abs().sum() > 0 or (len(priced) and priced["rate"].median() < 1)
     if subsidised:
@@ -263,13 +293,16 @@ def analyze(df, p, temp_fn=None):
         tot = items[ITEMS].fillna(0).sum()
         breakdown = pd.DataFrame({"item": ITEMS, "amount": tot.values})
         breakdown = breakdown[breakdown["amount"] != 0]
-        grand = tot.sum()
+        net = tot.sum()
+        grand = tot[tot > 0].sum()              # shares are of the gross charges; rebates are shown separately
+        credits = -tot[tot < 0].sum()
         if grand > 0:
             parts = [f"{LABEL[r['item']].lower()} {r['amount'] / grand * 100:.0f}%"
-                     for _, r in breakdown.sort_values("amount", ascending=False).iterrows()
-                     if abs(r["amount"]) >= 0.005 * grand]
+                     for _, r in breakdown[breakdown["amount"] > 0].sort_values("amount", ascending=False).iterrows()
+                     if r["amount"] >= 0.005 * grand]
+            tail = (f" Rebates and incentives of {credits:,.0f} are deducted, leaving {net:,.0f}." if credits > 0 else "")
             F.append((OK, f"Where the money goes ({len(items)} bill(s) with line items, "
-                          f"{grand:,.0f} in total): " + ", ".join(parts) + "."))
+                          f"{grand:,.0f} of charges): " + ", ".join(parts) + "." + tail))
         pen = items["pf_adjustment"].clip(lower=0).sum()
         inc = -items["pf_adjustment"].clip(upper=0).sum()
         if pen > 0:
@@ -475,7 +508,8 @@ def analyze(df, p, temp_fn=None):
            "n_dem_exact": n_dem_exact}
     return {"findings": F, "warnings": W, "totals": totals, "usage": u, "unit": unit,
             "breakdown": breakdown, "price_ok": price_ok, "autofill": auto,
-            "actions": A, "kpi": K, "coverage": cov, "params": p}
+            "actions": A, "kpi": K, "coverage": cov, "params": p,
+            "annual_units": ann_units, "annual_months": ann_n, "annual_note": ann_note, "annual_spend": ann_spend}
 
 
 # ------------------------------ extensions -------------------------------
@@ -518,10 +552,10 @@ def confidence(cov):
 def extend(res, df, p):
     """Adds optional analyses to the result: capacitor sizing, baseload, carbon, measures, solar, logger."""
     F, A, K, t, u, cov = res["findings"], res["actions"], res["kpi"], res["totals"], res["usage"], res["coverage"]
-    p = {**res["params"], **{k: v for k, v in p.items() if k not in ("energy_rate", "demand_rate", "min_pct")}}
+    p = {**res["params"], **{k: v for k, v in p.items() if k not in ("energy_rate", "demand_rate", "min_pct", "rebate_rate")}}
     rate_val = p.get("energy_rate") or t["rate"]
     unit = res["unit"]
-    annual_units = float(u["units"].mean()) * 12 if len(u) else 0.0
+    annual_units = float(res.get("annual_units") or (float(u["units"].mean()) * 12 if len(u) else 0.0))
 
     def act(title, why, tag, effort, kind="none", lo=None, hi=None, note="", cost=None):
         A.append(dict(title=title, why=why, tag=tag, effort=effort, kind=kind, lo=lo, hi=hi,
@@ -698,7 +732,7 @@ def build_summary(res, ctx):
     if bd is not None and len(bd) and bd["amount"].sum() > 0:
         top = bd.sort_values("amount", ascending=False).iloc[0]
         s += (f" The largest cost component is {LABEL[top['item']].lower()}, "
-              f"{top['amount'] / bd['amount'].sum() * 100:.0f}% of the itemised charges "
+              f"{top['amount'] / bd[bd['amount'] > 0]['amount'].sum() * 100:.0f}% of the itemised charges "
               f"(based on {cov['n_items']} itemised bill(s)).")
     ann = [a for a in A if a["kind"] == "annual" and a["hi"]]
     if ann:
@@ -911,14 +945,16 @@ def build_pdf(res, ctx, summary, params):
 
     bd = res["breakdown"]
     if bd is not None and len(bd) and bd["amount"].sum() > 0:
-        grand = bd["amount"].sum()
-        rows = [[Paragraph(h, cellb) for h in ("Charge", "Amount", "Share")]]
+        grand = bd[bd["amount"] > 0]["amount"].sum()
+        net = bd["amount"].sum()
+        rows = [[Paragraph(h, cellb) for h in ("Charge", "Amount", "Share of charges")]]
         for _, r in bd.sort_values("amount", ascending=False).iterrows():
             rows.append([P(LABEL[r["item"]], cell), P(f"{cur} {r['amount']:,.0f}", cell),
                          P(f"{r['amount'] / grand * 100:.0f}%", cell)])
         S += [KeepTogether([Paragraph("Analysis: where the money goes", h2),
                             P(f"Based on {cov['n_items']} bill(s) with line items "
-                              f"({cur} {grand:,.0f} in total). Shares may differ in other months.", small),
+                              f"({cur} {grand:,.0f} of charges, {cur} {net:,.0f} after rebates and incentives). "
+                              "Shares may differ in other months.", small),
                             Spacer(1, 4), table(rows, [8 * cm, 4.5 * cm, 3 * cm]), Spacer(1, 6),
                             pic(imgs["breakdown"], 13 * cm)])]
 
@@ -989,6 +1025,8 @@ def build_pdf(res, ctx, summary, params):
              "(peak demand x hours in the month), with kW and kVA treated as equal; the bill-definition load "
              "factor uses contract demand instead of peak demand.",
              "Savings are indicative estimates based only on the bills supplied, not guarantees."]
+    if res.get("annual_months", 12) < 12:
+        notes.append(f"Yearly figures are {res.get('annual_note')}.")
     for lab in res.get("autofill", []):
         notes.append("Tariff input: " + lab + ".")
     for k, lab in (("energy_rate", "Energy charge per unit"), ("demand_rate", "Demand charge per kVA per month"),
@@ -1193,6 +1231,9 @@ def show_audit(df):
                                   min_value=0.0, max_value=100.0, value=0.0,
                                   help="If the bill does not print it: 0 if demand is billed on actual readings only, "
                                        "or the % from your tariff, or 100 if billed on contract demand.")
+        rebate_rate = st.number_input("Consumption rebate per unit (0 = use the bill)", min_value=0.0, value=0.0,
+                                      help="If the bill pays a rebate on units above a reference level, a unit you save "
+                                           "may lose that rebate, so saved units are valued lower by this amount.")
         tariff_notes = st.text_area("Tariff notes (optional): paste rules or penalties from the bill")
     with st.expander("Site location and roof (needed for the solar recommendation)", expanded=True):
         site_type = st.selectbox("Type of site", ["Factory", "Other (office, commercial, etc.)"],
@@ -1248,7 +1289,7 @@ def show_audit(df):
         logo_file = st.file_uploader("Logo (optional)", type=["png", "jpg", "jpeg"], key="logo")
         polish = st.checkbox("Polish the executive summary with AI (numbers are checked)", value=False)
 
-    params = {"energy_rate": energy_rate, "demand_rate": demand_rate, "min_pct": min_pct,
+    params = {"energy_rate": energy_rate, "demand_rate": demand_rate, "min_pct": min_pct, "rebate_rate": rebate_rate,
               "use_weather": use_weather, "lat": lat, "lon": lon, "pf_target": pf_target,
               "emission": emission, "solar_kwp": solar_kwp, "solar_yield": solar_yield,
               "solar_cost": solar_cost, "measures": measures, "logger": logger,
@@ -1260,7 +1301,7 @@ def show_audit(df):
         return
     res = extend(res, df, params)
     res = add_recommendations(res, df, params)
-    params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct")}}
+    params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct", "rebate_rate")}}
     for w in res["warnings"]:
         st.warning(w)
     for a_ in res["autofill"]:
@@ -1462,6 +1503,10 @@ with tab1:
                 if units:
                     st.info("Demand unit on the bills: " + ", ".join(map(str, units)))
             st.success(f"{len(audit_df)} month(s) ready. Open the Audit tab.")
+            if audit_df["units"].notna().sum() < 12:
+                st.info(f"Only {int(audit_df['units'].notna().sum())} month(s) of usage were read, so yearly savings are "
+                        "scaled up from them and can be off by 10% or more. Tick the 12-month charts option above and "
+                        "read the bills again for a full year.")
             st.download_button("Download clean CSV",
                                audit_df.drop(columns=["source"], errors="ignore").to_csv(index=False),
                                "bills_clean.csv", "text/csv")
