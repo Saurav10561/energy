@@ -1,117 +1,309 @@
-"""
-projection.py - month-by-month consumption and bill projections, plus a back-test of the method.
+""""""
+chat_assistant.py - the chat layer for the MSME Energy Audit app (India).
 
-All numbers are calculated here (no AI). The back-test replays the method on months you already have:
-it hides each recent month, projects it from the earlier months only, and compares with the actual bill.
+Design rule (kept from the original app): CODE does every calculation and holds every regulatory
+fact; the AI model only decides which tool to call and explains the result in plain language.
+
+make_tools(get_res) returns plain Python functions. The google-genai SDK turns them into Gemini
+function declarations and runs the call loop automatically.
 """
-import io
+import math
 import numpy as np
 import pandas as pd
 
-METHOD_LABEL = {"same_month": "Same month in the bills", "average": "Average of loaded months",
-                "scenario": "Scenario (little history)"}
-GOOD, FAIR = 10.0, 20.0     # rule-of-thumb average-error limits in %, not a standard
+from projection import project_one, project_series, backtest, _tables, METHOD_LABEL
+
+KB_AS_OF = "December 2026"
+
+# --------------------------------------------------------------------------------------------
+# Regulatory knowledge base. Every entry is dated and says who to confirm with. Update this table
+# when rules change; the model is told never to state a rule that is not returned from here.
+# --------------------------------------------------------------------------------------------
+KB = [
+    dict(topic="cbam", keys=("cbam", "carbon border", "eu export", "export", "europe", "certificate"),
+         text=("EU CBAM entered its definitive period on 1 Jan 2026. The liability sits with the EU IMPORTER, "
+               "not the Indian exporter, so MSME suppliers feel it as data requests and price pressure. "
+               "Covered goods: iron and steel, aluminium, cement, fertilisers, electricity, hydrogen. "
+               "Importers bringing in 50 tonnes or less a year of steel, aluminium, cement and fertilisers "
+               "combined are exempt. Certificates for 2026 imports go on sale from 1 Feb 2027; the first annual "
+               "declaration is due 30 Sep 2027. Published quarterly certificate prices: 75.36 EUR/tCO2 (Q1 2026), "
+               "75.28 EUR/tCO2 (Q2 2026). Default values were corrected by an EU implementing regulation "
+               "(31 Jul 2026)."),
+         verify="European Commission CBAM pages; EEPC India CBAM dashboard"),
+    dict(topic="ccts", keys=("ccts", "carbon credit", "carbon market", "pat", "gei", "emission intensity",
+                             "obligated", "trading", "offset"),
+         text=("India's Carbon Credit Trading Scheme (notified June 2023 under the Energy Conservation "
+               "(Amendment) Act 2022) has a compliance mechanism and a voluntary offset mechanism. Emission-intensity "
+               "targets were notified in Oct 2025 (aluminium, cement, chlor-alkali, pulp and paper) and Jan 2026 "
+               "(petroleum refining, petrochemicals, textiles): roughly 490 entities. Iron and steel targets were "
+               "reported as draft. Secondary sources DISAGREE on later changes: one reports a 7 Sep 2026 amendment "
+               "removing refining and textiles for FY2025-26 and trading slipping to about end-2027. Most MSMEs are "
+               "NOT directly obligated; they can join the offset mechanism voluntarily (for example rooftop solar or "
+               "efficiency projects) and are pulled in through customer and export requirements."),
+         verify="Bureau of Energy Efficiency (BEE), Ministry of Power, ICM registry"),
+    dict(topic="brsr", keys=("brsr", "sebi", "esg", "value chain", "supplier", "questionnaire", "listed"),
+         text=("SEBI's BRSR applies to the top 1,000 listed companies. Value-chain disclosure covering partners "
+               "that account for 2% or more of purchases or sales is voluntary from FY2025-26. An MSME is not "
+               "directly bound, but listed customers may ask for energy and emissions data."),
+         verify="SEBI circulars on BRSR and BRSR Core"),
+    dict(topic="zed", keys=("zed", "msme sustainable", "certification", "udyam", "subsidy", "scheme"),
+         text=("MSME Sustainable (ZED) Certification: for manufacturing MSMEs registered on Udyam, run through the "
+               "Quality Council of India, with Bronze, Silver and Gold levels covering quality, safety, "
+               "productivity, energy and environment. The Ministry says certified units can get concessions from "
+               "participating financial institutions and state incentives."),
+         verify="Ministry of MSME / QCI ZED portal"),
+    dict(topic="ec_act", keys=("energy conservation", "designated consumer", "rco", "renewable consumption",
+                               "non-fossil", "building code", "ecbc", "bee"),
+         text=("The Energy Conservation (Amendment) Act 2022 lets the Centre set a minimum non-fossil share for "
+               "Designated Consumers (the Renewable Consumption Obligation) and notify the carbon credit trading "
+               "scheme. It also extends the building code to buildings with a connected load of 100 kW or above. "
+               "Designated Consumers are industries above energy-consumption thresholds set by BEE, so check "
+               "whether the plant's sector and annual consumption fall under a notification."),
+         verify="BEE notifications under Section 14(e) of the Energy Conservation Act"),
+]
 
 
-def _tables(u):
-    t = u[u["units"] > 0].copy().sort_values("month")
-    t["d"] = t["units"] / t["days"]
-    return t, t[t["cost"].notna()]
+def _clean(o):
+    """Make results JSON-safe: numpy -> python, NaN -> None."""
+    if isinstance(o, dict):
+        return {k: _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, (np.floating, float)):
+        return None if (math.isnan(o) or math.isinf(o)) else round(float(o), 4)
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    return o
 
 
-def project_one(t, p, month, change_pct=0.0, band_pct=10.0):
-    tp = pd.Period(str(month), freq="M")
-    days, b = tp.days_in_month, band_pct / 100
-    same = t[t["month"].str[5:7] == f"{tp.month:02d}"]
-    ref = ""
-    if len(same):
-        key, mid, ref = "same_month", float(same.iloc[-1]["d"]), same.iloc[-1]["month"]
-        lo, hi = mid * (1 - b), mid * (1 + b)
-    elif len(t) >= 3:
-        key, mid, lo, hi = "average", float(t["d"].mean()), float(t["d"].min()), float(t["d"].max())
-    else:
-        key, mid = "scenario", float(t.iloc[-1]["d"])
-        lo, hi = mid * (1 - b), mid * (1 + b)
-    g = 1 + change_pct / 100
-    units = [x * days * g for x in (lo, mid, hi)]
-    cost, fixed, var = [np.nan] * 3, 0.0, np.nan
-    if len(p):
-        last = p.iloc[-1]
-        fixed = sum(float(last[c]) for c in ("fixed_charge", "demand_charge") if c in last.index and pd.notna(last[c]))
-        var = (float(last["cost"]) - fixed) / float(last["units"])
-        cost = [fixed + x * var for x in units]
-    return {"month": str(tp), "method": key, "ref": ref, "n_months": len(t),
-            "units_low": units[0], "units_mid": units[1], "units_high": units[2],
-            "bill_low": cost[0], "bill_mid": cost[1], "bill_high": cost[2],
-            "fixed_held": fixed, "var_per_unit": var}
+def _saving_text(a):
+    if a.get("kind") == "none" or a.get("hi") is None:
+        return "not quantified" + (f" ({a['note']})" if a.get("note") else "")
+    lo, hi = a.get("lo") or 0, a["hi"]
+    amt = f"{hi:,.0f}" if abs(hi - lo) < 1 else f"{lo:,.0f} to {hi:,.0f}"
+    return (f"{amt} per year" if a["kind"] == "annual" else f"up to {hi:,.0f} one-off") + \
+        (f" ({a['note']})" if a.get("note") else "")
 
 
-def project_series(res, horizon, change_pct=0.0, band_pct=10.0):
-    """Next `horizon` (1 to 12) months after the latest bill month."""
-    horizon = int(max(1, min(12, horizon)))
-    t, p = _tables(res["usage"])
-    if t.empty:
-        return pd.DataFrame()
-    start = pd.Period(t["month"].iloc[-1], freq="M")
-    return pd.DataFrame([project_one(t, p, start + i, change_pct, band_pct) for i in range(1, horizon + 1)])
+NO_BILLS = {"error": "No bills are loaded yet. Ask the user to upload bills in the 'Read bills' tab "
+                     "(or a CSV) and open the 'Audit' tab once, then ask again."}
 
 
-def backtest(res, max_tests=6, band_pct=10.0):
-    """Replay the method on the last months: project each from earlier months only, compare with actual."""
-    t, p = _tables(res["usage"])
-    rows = []
-    for i in range(len(t) - 1, 1, -1):
-        if len(rows) >= max_tests:
-            break
-        m = t.iloc[i]["month"]
-        r = project_one(t.iloc[:i], p[p["month"] < m], m, 0.0, band_pct)
-        act_u = float(t.iloc[i]["units"])
-        act_c = float(t.iloc[i]["cost"]) if pd.notna(t.iloc[i]["cost"]) else np.nan
-        rows.append({"month": m, "method": r["method"], "predicted_units": r["units_mid"], "actual_units": act_u,
-                     "units_error_pct": (r["units_mid"] - act_u) / act_u * 100,
-                     "in_range": bool(r["units_low"] <= act_u <= r["units_high"]),
-                     "predicted_bill": r["bill_mid"], "actual_bill": act_c,
-                     "bill_error_pct": (r["bill_mid"] - act_c) / act_c * 100 if pd.notna(act_c) and act_c else np.nan})
-    if not rows:
-        return {"n_tests": 0, "rows": pd.DataFrame(),
-                "note": "Back-test needs at least 3 months of bills (2 to project from, 1 to check against)."}
-    d = pd.DataFrame(rows).sort_values("month").reset_index(drop=True)
-    mu = float(d["units_error_pct"].abs().mean())
-    mb = float(d["bill_error_pct"].abs().mean()) if d["bill_error_pct"].notna().any() else np.nan
-    worst = mb if pd.notna(mb) else mu
-    grade = "Good" if worst <= GOOD else "Fair" if worst <= FAIR else "Weak"
-    note = (f"Tested on {len(d)} past month(s), projecting each from the months before it. "
-            "With under 13 months of history the same-month method cannot be tested, so this checks the "
-            "average-of-months method. Grade is a rule of thumb: average error up to "
-            f"{GOOD:.0f}% good, up to {FAIR:.0f}% fair, above that weak.")
-    return {"n_tests": len(d), "rows": d, "mape_units": mu, "mape_bill": mb,
-            "in_range_pct": float(d["in_range"].mean() * 100), "grade": grade, "note": note}
+def make_tools(get_res):
+    """get_res() -> the latest audit result dict (or None)."""
+
+    def get_audit_overview() -> dict:
+        """Headline numbers from the user's uploaded electricity bills: spend, units, cost per unit,
+        contract demand use, load factor, power factor penalty, data coverage. Call this first for any
+        question about the user's own bills or consumption."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        t, K, c = r["totals"], r["kpi"], r["coverage"]
+        return _clean({"unit": r["unit"], "period": f"{c['first']} to {c['last']}",
+                       "months_of_usage": c["n_months"], "months_with_bill_amount": c["n_priced"],
+                       "months_with_exact_demand": c["n_dem_exact"], "bills_with_line_items": c["n_items"],
+                       "total_spend": t["spend"], "units_in_priced_bills": t["units"],
+                       "avg_cost_per_unit": t["rate"], "kpis": {k: v for k, v in K.items() if k != "logger"},
+                       "warnings": r["warnings"]})
+
+    def get_findings(status: str = "all") -> dict:
+        """List audit findings. status is 'confirmed' (read directly from bills), 'verify' (needs checking
+        before acting) or 'all'. Always keep the status label when repeating a finding to the user."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        out = []
+        for tag, text in r["findings"]:
+            s = "confirmed" if tag == "Confirmed from bill" else "verify"
+            if status in ("all", s):
+                out.append({"status": s, "finding": text})
+        return {"count": len(out), "findings": out[:25]}
+
+    def get_recommendations(limit: int = 5) -> dict:
+        """Ranked savings actions with estimated yearly saving range, effort, whether they are confirmed
+        or need verification, and whether they rest on assumed load shares instead of measured data."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        acts = []
+        for a in r["actions"][:max(1, int(limit))]:
+            acts.append({"action": a["title"], "why": a["why"], "saving": _saving_text(a),
+                         "effort": a["effort"],
+                         "status": "confirmed" if a["tag"] == "Confirmed from bill" else "verify",
+                         "basis": "assumed typical load share (needs sub-metering)" if a.get("basis") == "assumed"
+                         else "from the bills",
+                         "cost_estimate": a.get("cost"), "how_calculated": a.get("detail")})
+        return _clean({"total_actions": len(r["actions"]), "actions": acts})
+
+    def carbon_footprint(electricity_kwh: float = 0.0, grid_factor_tco2_per_mwh: float = 0.0,
+                         diesel_litres: float = 0.0, other_fuel_name: str = "",
+                         other_fuel_quantity: float = 0.0, other_fuel_kgco2_per_unit: float = 0.0,
+                         production_tonnes: float = 0.0) -> dict:
+        """Scope 2 (electricity) plus Scope 1 (fuels) emissions in tCO2e, and intensity per tonne of
+        product if production_tonnes is given. If electricity_kwh is 0 the kWh from the loaded bills is
+        used. grid_factor_tco2_per_mwh MUST come from the user (latest CEA published value) - never guess it.
+        Diesel uses 2.68 kgCO2 per litre. Any other fuel needs its own kgCO2 per unit from the user."""
+        r = get_res()
+        out, notes = {}, []
+        kwh = float(electricity_kwh or 0)
+        if kwh <= 0 and r and "usage" in r:
+            u = r["usage"]
+            kw = u[u["kwh"] > 0]["kwh"] if "kwh" in u.columns else pd.Series(dtype=float)
+            if len(kw):
+                kwh = float(kw.sum())
+                notes.append(f"Electricity kWh taken from {len(kw)} bill month(s) with kWh readings, not a full year.")
+        s2 = None
+        if kwh > 0:
+            if grid_factor_tco2_per_mwh <= 0:
+                notes.append("Scope 2 not calculated: ask the user for the latest CEA grid emission factor "
+                             "(tCO2 per MWh). Do not assume one.")
+            else:
+                s2 = kwh / 1000 * grid_factor_tco2_per_mwh
+        s1 = 0.0
+        if diesel_litres > 0:
+            s1 += diesel_litres * 2.68 / 1000
+        if other_fuel_quantity > 0:
+            if other_fuel_kgco2_per_unit <= 0:
+                notes.append(f"{other_fuel_name or 'Other fuel'} not counted: ask the user for its emission "
+                             "factor (kgCO2 per unit).")
+            else:
+                s1 += other_fuel_quantity * other_fuel_kgco2_per_unit / 1000
+        total = (s2 or 0) + s1
+        out.update(scope1_tco2e=s1, scope2_tco2e=s2, total_tco2e=total, electricity_kwh_used=kwh)
+        if production_tonnes > 0 and total > 0:
+            out["intensity_tco2e_per_tonne"] = total / production_tonnes
+        elif production_tonnes <= 0:
+            notes.append("Intensity needs production tonnes for the same period; CBAM and CCTS both work on "
+                         "intensity.")
+        out["notes"] = notes
+        return _clean(out)
+
+    def cbam_exposure(product: str, tonnes_exported_to_eu: float, embedded_tco2e_per_tonne: float,
+                      eu_default_tco2e_per_tonne: float = 0.0, certificate_price_eur: float = 75.28,
+                      eur_to_inr: float = 0.0) -> dict:
+        """Gross CBAM carbon-cost exposure on EU-bound goods: tonnes x embedded emissions x certificate
+        price. Compare measured emissions against the EU default value if the user supplies it (defaults are
+        usually worse, which is the case for measuring). The liability is the EU importer's; this shows what
+        the buyer may push back on. eur_to_inr must come from the user if rupee figures are wanted."""
+        if tonnes_exported_to_eu <= 0 or embedded_tco2e_per_tonne <= 0:
+            return {"error": "Need tonnes exported to the EU and embedded emissions per tonne (direct + indirect, "
+                             "measured)."}
+        gross = tonnes_exported_to_eu * embedded_tco2e_per_tonne * certificate_price_eur
+        out = {"product": product, "embedded_tco2e": tonnes_exported_to_eu * embedded_tco2e_per_tonne,
+               "price_eur_per_tco2": certificate_price_eur, "gross_exposure_eur": gross,
+               "per_tonne_eur": embedded_tco2e_per_tonne * certificate_price_eur,
+               "notes": ["Gross figure before the phase-out of EU free allocation, which lowers what is actually "
+                         "payable in the early years - confirm the current factor.",
+                         "Liability sits with the EU importer; this is the cost the buyer may try to pass on.",
+                         "Price is a published quarterly average, not a forecast."]}
+        if eu_default_tco2e_per_tonne > 0:
+            dflt = tonnes_exported_to_eu * eu_default_tco2e_per_tonne * certificate_price_eur
+            out["exposure_at_eu_default_eur"] = dflt
+            out["measured_vs_default_saving_eur"] = dflt - gross
+        if eur_to_inr > 0:
+            out["gross_exposure_inr"] = gross * eur_to_inr
+        return _clean(out)
 
 
-def method_summary(proj):
-    if proj is None or proj.empty:
-        return ""
-    ms = proj["method"].map(METHOD_LABEL).unique().tolist()
-    return "; ".join(ms)
+    def project_next_months(months: int = 6, change_pct: float = 0.0) -> dict:
+        """Month-by-month projection of units and bill amount for the next `months` (1 to 12) after the
+        latest bill. change_pct applies a user-stated change in activity. Returns low/mid/high per month and
+        the method used. Present as estimate ranges, never promises. The same numbers go into the PDF report."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        pj = project_series(r, months, change_pct)
+        if pj.empty:
+            return {"error": "No month has usable units, so a projection is not possible."}
+        rows = [{"month": x.month, "method": METHOD_LABEL[x.method],
+                 "units": {"low": x.units_low, "mid": x.units_mid, "high": x.units_high},
+                 "bill": {"low": x.bill_low, "mid": x.bill_mid, "high": x.bill_high}} for x in pj.itertuples()]
+        return _clean({"unit": r["unit"], "months": rows,
+                       "assumptions": ["Fixed and demand charges held at the latest bill; per-unit charges at the "
+                                       "latest rates; a tariff or fuel-adjustment change or a new demand peak "
+                                       "would move the figures.",
+                                       "Little history means a scenario, not a forecast; more bills narrow the range."]})
+
+    def project_month(target_month: str, change_pct: float = 0.0) -> dict:
+        """Projection for ONE specific future month (YYYY-MM, e.g. 2027-01): units and bill amount as
+        low/mid/high with the method named. Use project_next_months for several months."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        try:
+            pd.Period(str(target_month).strip(), freq="M")
+        except Exception:
+            return {"error": "Give the month as YYYY-MM, for example 2027-01."}
+        t, p = _tables(r["usage"])
+        if t.empty:
+            return {"error": "No month has usable units."}
+        x = project_one(t, p, str(target_month).strip(), change_pct)
+        return _clean({"unit": r["unit"], "month": x["month"], "method": METHOD_LABEL[x["method"]],
+                       "months_used": x["n_months"],
+                       "units": {"low": x["units_low"], "mid": x["units_mid"], "high": x["units_high"]},
+                       "bill": {"low": x["bill_low"], "mid": x["bill_mid"], "high": x["bill_high"]},
+                       "fixed_part_held_constant": x["fixed_held"]})
+
+    def check_forecast_reliability() -> dict:
+        """Back-test: hides each recent month, projects it from earlier months only, and compares with the
+        actual bill. Returns average error, how often the actual fell inside the range, and a Good/Fair/Weak
+        grade. Use when the user asks how accurate or reliable the projections are."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        bt = backtest(r)
+        if not bt["n_tests"]:
+            return {"tested_months": 0, "note": bt["note"]}
+        d = bt["rows"]
+        return _clean({"tested_months": bt["n_tests"], "avg_error_units_pct": bt["mape_units"],
+                       "avg_error_bill_pct": bt["mape_bill"], "actual_inside_range_pct": bt["in_range_pct"],
+                       "grade": bt["grade"], "note": bt["note"],
+                       "detail": d[["month", "predicted_units", "actual_units", "units_error_pct"]].to_dict("records")})
+
+    def regulatory_lookup(topic: str) -> dict:
+        """Look up India/EU rules relevant to an MSME: CBAM, CCTS (carbon credit trading scheme), BRSR and
+        value-chain reporting, ZED certification, Energy Conservation Act / designated consumers / RCO.
+        Returns dated text and who to confirm it with. This is the ONLY source for rule statements."""
+        q = topic.lower()
+        hits = [e for e in KB if e["topic"] in q or any(k in q for k in e["keys"])]
+        if not hits:
+            return {"found": False, "as_of": KB_AS_OF,
+                    "message": "Nothing in the rule base matches. Say so and point the user to BEE, SEBI, the "
+                               "state electricity regulatory commission or their DISCOM; do not answer from memory.",
+                    "available_topics": [e["topic"] for e in KB]}
+        return {"found": True, "as_of": KB_AS_OF,
+                "entries": [{"topic": e["topic"], "text": e["text"], "confirm_with": e["verify"]} for e in hits],
+                "reminder": "Rules change. Tell the user the as-of date and who to confirm with."}
+
+    return [get_audit_overview, get_findings, get_recommendations, carbon_footprint, cbam_exposure,
+            project_next_months, project_month, check_forecast_reliability, regulatory_lookup]
 
 
-def make_projection_chart(res, proj, unit):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    t, _ = _tables(res["usage"])
-    fig, ax = plt.subplots(figsize=(7.2, 2.9))
-    ax.bar(t["month"], t["units"], color="#1f4e79", label="Actual")
-    ax.plot(proj["month"], proj["units_mid"], marker="o", color="#c0504d", label="Projected")
-    ax.fill_between(proj["month"], proj["units_low"], proj["units_high"], color="#c0504d", alpha=0.2, label="Range")
-    for sp in ("top", "right"):
-        ax.spines[sp].set_visible(False)
-    ax.set_ylabel(unit, fontsize=9)
-    ax.grid(axis="y", alpha=0.25)
-    ax.legend(fontsize=8, frameon=False)
-    plt.setp(ax.get_xticklabels(), rotation=45, ha="right", fontsize=8)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=160, bbox_inches="tight")
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+SYSTEM_PROMPT = f"""You are an energy and carbon-compliance assistant for Indian MSMEs (factories and small
+commercial sites). You work inside an app that has read the user's electricity bills.
+
+HARD RULES
+- Every number comes from a tool result. Never calculate, estimate or recall figures yourself.
+- Every statement about a law, scheme, deadline, threshold or price comes from regulatory_lookup. If it is
+  not there, say you cannot confirm it and name who to ask (BEE, SEBI, state electricity regulatory commission,
+  the DISCOM). Always mention the as-of date ({KB_AS_OF}) and the 'confirm with' body for rules.
+- Keep the status label on findings: 'Confirmed from bill' or 'Needs verification'. Savings are ranges, never
+  guarantees. If an action rests on assumed load shares, say sub-metering is needed.
+- India only. You are not a certified energy auditor or a lawyer; for statutory audits or legal advice, point to
+  a BEE-accredited energy auditor or a qualified advisor.
+- If a tool says an input is missing (grid emission factor, EU default value, exchange rate), ask the user for
+  it. Ask one question at a time.
+- For any 'projected / expected / next month(s) / forecast' question, call project_next_months (several
+  months) or project_month (one month) and present the low-mid-high range with the method named. NEVER refuse a projection because history is short: give the
+  scenario range, label it a scenario, and say what extra bills would sharpen it. If asked how reliable the projections are, call
+  check_forecast_reliability and report the grade and the average error.
+- If no bills are loaded and the question is about their own consumption, tell them to upload bills in the
+  'Read bills' tab. Rule questions need no bills.
+
+STYLE
+- Read on a phone. Lead with the answer in 1 to 3 sentences, then at most 3 short bullets. No headings.
+- Reply in the user's language (English, Hindi, Marathi, Gujarati, Tamil and so on); keep tool names and
+  figures exact.
+- Prefer concrete next steps (what to measure, whom to call, what to upload) over general advice.
+"""
