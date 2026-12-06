@@ -258,7 +258,8 @@ def make_tools(get_res):
         d = bt["rows"]
         return _clean({"tested_months": bt["n_tests"], "avg_error_units_pct": bt["mape_units"],
                        "avg_error_bill_pct": bt["mape_bill"], "actual_inside_range_pct": bt["in_range_pct"],
-                       "grade": bt["grade"], "note": bt["note"],
+                       "grade": bt["grade"], "methods_compared": bt["comparison"], "method_used": METHOD_LABEL[bt["selected"]],
+                       "note": bt["note"],
                        "detail": d[["month", "predicted_units", "actual_units", "units_error_pct"]].to_dict("records")})
 
     def regulatory_lookup(topic: str) -> dict:
