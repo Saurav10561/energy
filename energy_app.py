@@ -10,6 +10,8 @@ import requests
 from msedcl_parser import parse_msedcl_pdf, to_app_row
 from recommendations import add_recommendations
 from chat_assistant import make_tools, SYSTEM_PROMPT
+from projection import (project_series, backtest, make_projection_chart, method_summary,
+                        METHOD_LABEL)
 
 NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", "contracted_kva",
             "power_factor", "total_current_charges", "fixed_charge", "demand_charge", "wheeling_charge",
@@ -660,6 +662,13 @@ def build_xlsx(res, ctx):
             b = res["breakdown"].copy()
             b["item"] = b["item"].map(LABEL)
             b.to_excel(xw, sheet_name="Cost breakdown", index=False)
+        pj, bt = ctx.get("projection"), ctx.get("backtest")
+        if pj is not None and len(pj):
+            x = pj.copy()
+            x["method"] = x["method"].map(METHOD_LABEL)
+            x.to_excel(xw, sheet_name="Projection", index=False)
+        if bt and bt.get("n_tests"):
+            bt["rows"].to_excel(xw, sheet_name="Projection back-test", index=False)
     return out.getvalue()
 
 
@@ -957,6 +966,44 @@ def build_pdf(res, ctx, summary, params):
     else:
         S += [rec_head, P("No action stands out from the data supplied.")]
 
+    pj, bt = ctx.get("projection"), ctx.get("backtest")
+    if pj is not None and len(pj):
+        rng = lambda lo, hi: f"{lo:,.0f} to {hi:,.0f}"
+        rows = [[Paragraph(h, cellb) for h in ("Month", f"{unit} (mid)", f"{unit} range", f"Bill ({cur}, mid)",
+                                               f"Bill range ({cur})", "Basis")]]
+        for _, r in pj.iterrows():
+            has_c = pd.notna(r["bill_mid"])
+            rows.append([P(r["month"], cell), P(f"{r['units_mid']:,.0f}", cell),
+                         P(rng(r["units_low"], r["units_high"]), cell),
+                         P(f"{r['bill_mid']:,.0f}" if has_c else "-", cell),
+                         P(rng(r["bill_low"], r["bill_high"]) if has_c else "-", cell),
+                         P(METHOD_LABEL[r["method"]], cell)])
+        chg = ctx.get("change_pct") or 0
+        S += [Paragraph(f"Projection: next {len(pj)} month(s)", h2),
+              P("Calculated from the months in this review by a fixed rule, not by AI. Ranges show the spread "
+                "seen in the bills (or a stated band where history is short). Fixed and demand charges are held at "
+                "the latest bill and per-unit charges at the latest rates, so a tariff change, a fuel-adjustment "
+                "change or a new demand peak would move the figures." +
+                (f" An expected activity change of {chg:+g}% was applied." if chg else "")),
+              Spacer(1, 4), table(rows, [1.9 * cm, 2.1 * cm, 3.3 * cm, 2.6 * cm, 3.6 * cm, 3.5 * cm]), Spacer(1, 6),
+              pic(make_projection_chart(res, pj, unit))]
+        S += [Paragraph("How reliable is the projection?", h2)]
+        if bt and bt.get("n_tests"):
+            bd_ = bt["rows"]
+            brow = [[Paragraph(h, cellb) for h in ("Month tested", "Predicted", "Actual", "Error")]]
+            for _, r in bd_.iterrows():
+                brow.append([P(r["month"], cell), P(f"{r['predicted_units']:,.0f} {unit}", cell),
+                             P(f"{r['actual_units']:,.0f} {unit}", cell), P(f"{r['units_error_pct']:+.1f}%", cell)])
+            mb = bt["mape_bill"]
+            S += [P(f"Back-test result: {bt['grade']}. Average error {bt['mape_units']:.1f}% on {unit}"
+                    + (f" and {mb:.1f}% on the bill amount" if pd.notna(mb) else "") +
+                    f"; the actual month fell inside the projected range {bt['in_range_pct']:.0f}% of the time."),
+                  Spacer(1, 4), table(brow, [3.5 * cm, 4.5 * cm, 4.5 * cm, 3 * cm]), Spacer(1, 4),
+                  P(bt["note"], small)]
+        else:
+            S += [P((bt or {}).get("note", "Back-test not available.") +
+                    " Until then treat the projection as an indication only.")]
+
     det = [a for a in A if a.get("detail")]
     if det:
         S += [Paragraph("How each estimate was calculated", h2)]
@@ -1156,6 +1203,11 @@ def show_audit(df):
         contact = st.text_input("Contact details (optional)")
         logo_file = st.file_uploader("Logo (optional)", type=["png", "jpg", "jpeg"], key="logo")
         polish = st.checkbox("Polish the executive summary with AI (numbers are checked)", value=False)
+        horizon = st.slider("Projection horizon (months)", 1, 12, 6,
+                            help="How many months after the latest bill to project in the report.")
+        proj_change = st.number_input("Expected change in activity vs recent months (%)", min_value=-50.0,
+                                      max_value=100.0, value=0.0, step=5.0,
+                                      help="For example +15 if production will rise 15%. 0 = same as recent months.")
 
     params = {"energy_rate": energy_rate, "demand_rate": demand_rate, "min_pct": min_pct,
               "use_weather": use_weather, "lat": lat, "lon": lon, "pf_target": pf_target,
@@ -1206,6 +1258,21 @@ def show_audit(df):
         mark = "✅ Confirmed" if tag == OK else "⚠️ Verify"
         st.write(f"**{mark}:** {text}")
 
+    proj = project_series(res, horizon, proj_change)
+    bt = backtest(res)
+    st.subheader(f"Projection: next {horizon} month(s)")
+    st.caption("Calculated by code from your bills, not by AI. " + method_summary(proj) + ".")
+    if len(proj):
+        st.line_chart(proj.set_index("month")[["units_low", "units_mid", "units_high"]])
+        show = proj[["month", "units_mid", "units_low", "units_high", "bill_mid", "bill_low", "bill_high"]].round(0)
+        st.dataframe(show, hide_index=True)
+    if bt["n_tests"]:
+        st.metric("Back-test: average error on past months", f"{bt['mape_units']:.1f}%", bt["grade"],
+                  delta_color="off")
+        st.caption(bt["note"])
+    else:
+        st.caption(bt["note"])
+
     st.divider()
     st.subheader("Final report")
     costs = {}
@@ -1223,7 +1290,8 @@ def show_audit(df):
                    "currency": re.sub(r"\d", "", currency).strip() or "Rs",
                    "tariff_notes": tariff_notes.strip(), "costs": costs,
                    "company": company.strip(), "contact": contact.strip(),
-                   "logo": logo_file.getvalue() if logo_file is not None else None}
+                   "logo": logo_file.getvalue() if logo_file is not None else None,
+                   "projection": proj, "backtest": bt, "horizon": horizon, "change_pct": proj_change}
             summary = build_summary(res, ctx)
             if polish:
                 client = gemini_client()
