@@ -64,6 +64,20 @@ def build_alarms(res, pf_floor=0.95, demand_warn=0.90, cost_jump_pct=8.0, usage_
                 out.append({"level": "AMBER", "msg": f"Demand in {m} ({md:.0f} kVA) is "
                                                      f"{(md / prior.max() - 1) * 100:.0f}% above the earlier peak. "
                                                      "Find out what changed."})
+    kp = res.get("kpi", {})
+    cd_k, pk = kp.get("contract"), kp.get("peak")
+    if cd_k and pk and pk > cd_k and not any("above the contract" in o["msg"] for o in out):
+        out.append({"level": "RED", "msg": f"Within the last 12 months demand reached about {pk:.0f} kVA, above the "
+                                           f"{cd_k:.0f} kVA contract demand (taken from the bill's 75%-of-highest-demand "
+                                           "line or charts). Ask whether excess-demand charges applied and whether the "
+                                           "contract demand should be raised."})
+    if "max_demand_kva" in u.columns and "contracted_kva" in u.columns and u["contracted_kva"].notna().any():
+        cdv = float(u["contracted_kva"].dropna().iloc[-1])
+        earlier = u.iloc[:-1]
+        over_m = earlier[earlier["max_demand_kva"] > cdv]["month"].tolist()
+        if over_m:
+            out.append({"level": "RED", "msg": "Demand went above the contract demand in " + ", ".join(over_m) +
+                                               ". Excess-demand charges may have applied."})
     if "rate" in u.columns and u["rate"].notna().sum() >= 2:
         r = u["rate"].dropna()
         if r.iloc[-1] > r.iloc[-2] * (1 + cost_jump_pct / 100):
@@ -647,9 +661,10 @@ def render_suite(res):
 
     elif sec == SECTIONS[5]:
         vr = variable_rate(res)
-        units_year = float(u["units"].mean()) * 12 if len(u) else 0.0
+        units_year = float(res.get("annual_units") or (float(u["units"].mean()) * 12 if len(u) else 0.0))
+        yr_note = f" (scaled up from {res.get('annual_months')} month(s))" if res.get("annual_months", 12) < 12 else ""
         st.write(f"Your variable rate today: **{vr:.2f} per unit** (bill minus demand and fixed charges). "
-                 f"Annual units: {units_year:,.0f}.")
+                 f"Annual units: {units_year:,.0f}{yr_note}.")
         duty = st.number_input("Electricity duty (%)", min_value=0.0, value=float(u["ed_pct"].dropna().iloc[-1])
                                if "ed_pct" in u.columns and u["ed_pct"].notna().any() else 0.0)
         st.caption("Enter each supply offer (open access, group captive, solar PPA, green tariff). Add every per-unit "
@@ -735,7 +750,7 @@ def render_suite(res):
         shv = st.number_input("Peak the battery would shave (kVA)", min_value=0.0, value=0.0)
         if kwp > 0 and yld > 0:
             rate = variable_rate(res)
-            r = solar_battery(kwp, yld, float(u["units"].mean()) * 12, dsh, rate, sc, bk, bc, shv,
+            r = solar_battery(kwp, yld, float(res.get("annual_units") or float(u["units"].mean()) * 12), dsh, rate, sc, bk, bc, shv,
                               float(params.get("demand_rate") or 0))
             st.write(f"Solar: about **{r['generation']:,.0f} kWh** a year, {r['used_on_site']:,.0f} used on site, "
                      f"saving about **{r['solar_saving']:,.0f}** a year at {rate:.2f} per unit."
