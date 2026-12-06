@@ -39,42 +39,53 @@ AIR = dict(share=(0.12, 0.18), leak=0.25, fix=(0.60, 0.80))
 LIGHT = dict(share=(0.04, 0.06), saving=(0.40, 0.60))
 MOTOR = dict(share=(0.15, 0.25), saving=(0.15, 0.25))
 
-_FAILED = {}               # (lat, lon) -> time of last failed solar-data call
+_FAILED = {}               # (lat, lon) -> (time of last failed solar-data call, error text)
 
 
 # ------------------------------- solar data -------------------------------
 @functools.lru_cache(maxsize=32)
 def _pvgis(lat, lon):
-    """Monthly kWh per kWp from the EU PVGIS service (free, no key), tilt chosen by PVGIS."""
-    r = requests.get("https://re.jrc.ec.europa.eu/api/v5_2/PVcalc",
-                     params={"lat": lat, "lon": lon, "peakpower": 1, "loss": 14,
-                             "optimalangles": 1, "outputformat": "json"}, timeout=20)
-    r.raise_for_status()
-    monthly = [float(x["E_m"]) for x in r.json()["outputs"]["monthly"]["fixed"]]
-    if len(monthly) != 12 or sum(monthly) <= 0:
-        raise ValueError("unexpected PVGIS response")
-    return tuple(monthly)
+    """Monthly kWh per kWp from the EU PVGIS service (free, no key), tilt chosen by PVGIS.
+    Tries the current API versions in turn; the service has retired old versions before."""
+    err = None
+    for ver in ("v5_3", "v5_2", ""):
+        try:
+            r = requests.get(f"https://re.jrc.ec.europa.eu/api/{ver + '/' if ver else ''}PVcalc",
+                             params={"lat": lat, "lon": lon, "peakpower": 1, "loss": 14,
+                                     "optimalangles": 1, "outputformat": "json"},
+                             headers={"User-Agent": "energy-audit-app"}, timeout=20)
+            r.raise_for_status()
+            monthly = [float(x["E_m"]) for x in r.json()["outputs"]["monthly"]["fixed"]]
+            if len(monthly) != 12 or sum(monthly) <= 0:
+                raise ValueError("unexpected PVGIS response")
+            return tuple(monthly)
+        except Exception as e:                      # try the next version
+            err = e
+    raise err
 
 
 def solar_profile(lat, lon, fetch=None, user_annual=0.0):
-    """-> (12 monthly kWh per kWp, short source text)."""
-    monthly, src = None, ""
+    """-> (12 monthly kWh per kWp, short source text, error text or "")."""
+    monthly, src, err = None, "", ""
     if lat and lon:
         key = (round(float(lat), 2), round(float(lon), 2))
-        if time.time() - _FAILED.get(key, 0) > 600:        # do not retry a dead service on every rerun
+        if time.time() - _FAILED.get(key, (0, ""))[0] > 600:   # do not retry a dead service on every rerun
             try:
                 monthly = list((fetch or _pvgis)(*key))
                 src = f"PVGIS solar data for {key[0]:.2f}, {key[1]:.2f} ({sum(monthly):,.0f} kWh per kWp per year)"
-            except Exception:
-                _FAILED[key] = time.time()
+            except Exception as e:
+                err = f"{type(e).__name__}: {str(e)[:120]}"
+                _FAILED[key] = (time.time(), err)
+        else:
+            err = _FAILED[key][1]
     if monthly is None:
         monthly = [FALLBACK_YIELD / 12] * 12
         src = (f"a default yield of {FALLBACK_YIELD:,.0f} kWh per kWp per year "
                "(live solar data for the site could not be loaded)")
     if user_annual and user_annual > 0:
         monthly = [m * user_annual / sum(monthly) for m in monthly]
-        src = f"the yield of {user_annual:,.0f} kWh per kWp per year entered by the preparer"
-    return monthly, src
+        src, err = f"the yield of {user_annual:,.0f} kWh per kWp per year entered by the preparer", ""
+    return monthly, src, err
 
 
 # ----------------------------- per-unit values ------------------------------
@@ -142,7 +153,11 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     u = df[df["units"] > 0]
     if u.empty or tv.empty:
         return
-    Y, ysrc = solar_profile(lat, lon, user_annual=float(p.get("solar_yield") or 0))
+    Y, ysrc, yerr = solar_profile(lat, lon, user_annual=float(p.get("solar_yield") or 0))
+    if yerr:
+        res.setdefault("hints", []).append(
+            f"Live solar data could not be loaded ({yerr}), so a default yield of {FALLBACK_YIELD:,.0f} kWh per kWp "
+            "per year was used. Check the latitude and longitude, or enter the vendor's yield under the manual override.")
 
     day_kwh = {}
     for _, r in u.iterrows():
@@ -216,7 +231,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     res["kpi"]["solar_kwp"] = kwp
     res["kpi"]["solar_gen"] = gen_y
     res.setdefault("assumptions", []).append(
-        f"Solar: {kwp:g} kWp sized to daytime use; yield from {ysrc}; cost {cpk:,.0f} per kWp is a planning "
+        f"Solar: {kwp:g} kWp sized to daytime use; yield: {ysrc}; cost {cpk:,.0f} per kWp is a planning "
         "assumption (before subsidy, depreciation and financing); exports are valued at zero; the low case "
         f"takes {1 - GEN_HAIRCUT:.0%} off generation for soiling, outages and weekly-off days.")
 
@@ -247,6 +262,7 @@ def _power_factor(res, df, p, tv, unit, add):
         kvar = kw * (np.tan(np.arccos(r["pf"])) - np.tan(np.arccos(PF_TARGETS[1])))
         kvar_txt = f" The worst month ({r['month']}) points to roughly {kvar:.0f} kVAr of capacitors."
         res["kpi"]["kvar"] = float(kvar)
+        res["kpi"]["kvar_to_099"] = True
     why = (f"Your power factor averaged {pf_avg:.3f}. You are billed on kVAh, so every unit of reactive power the "
            f"machines draw is paid for like real energy. Lifting it to 0.98 to 0.99 removes about {sav[0]:,.0f} to "
            f"{sav[1]:,.0f} billed units a month.{kvar_txt} Check the capacitor bank and its controller first; "
@@ -261,6 +277,75 @@ def _power_factor(res, df, p, tv, unit, add):
     res.setdefault("assumptions", []).append(
         f"Power factor: savings are billed kVAh avoided at {PF_TARGETS[0]} to {PF_TARGETS[1]}; capacitor size is indicative and "
         "should be confirmed with a power analyzer.")
+
+
+# ------------------ power factor on a kWh-billed site (demand charge in kVA) ------------------
+def _power_factor_demand(res, df, p, unit):
+    """kWh-billed sites have no kVAh saving, but a better power factor lowers the kVA demand that is billed.
+    Keeps the capacitor action from the main analysis and, when the bill gives kVA demand and a demand rate is
+    known, puts a yearly range on it. Billing demand is taken as the larger of recorded demand and the minimum
+    billing share of the contract demand, as in the contract-demand review."""
+    if unit == "kVAh":
+        return
+    pfa = [a for a in res["actions"] if a["title"].startswith("Raise the power factor") and a["kind"] == "none"]
+    other_pf = any("power factor" in a["title"].lower() for a in res["actions"] if a not in pfa)
+    created = False
+    if pfa:
+        a = pfa[0]
+    elif other_pf:                 # a penalty-based action already covers it
+        return
+    else:                          # power factor between 0.90 and 0.98: the main analysis made no action; make one only if it can be valued
+        a = dict(title="Raise the power factor (capacitor bank / APFC panel)", why="", tag="Needs verification",
+                 effort="Medium", kind="none", lo=None, hi=None, note="", cost=None, basis="bill", detail="")
+        created = True
+    d = df[df["power_factor"].notna() & df["max_demand_kva"].notna()].copy()
+    rate = float(p.get("demand_rate") or 0)
+    f_min = float(p.get("min_pct") or 0) / 100
+    cd = res["kpi"].get("contract") or 0.0
+    in_kw = d["demand_unit"].astype(str).str.lower().eq("kw") if "demand_unit" in d.columns else pd.Series(False, index=d.index)
+    d = d[~in_kw]
+    if d.empty or rate <= 0:
+        a["note"] = ("no penalty seen in the bills supplied; enter the demand charge rate to estimate the saving "
+                     "from lower billed kVA demand" if not d.empty else
+                     "no penalty seen in the bills supplied; demand is in kW, so a better power factor does not "
+                     "change the billed demand")
+        a["basis"], a["detail"] = "bill", ""
+        return
+    d["pf"] = d["power_factor"].where(d["power_factor"] <= 1.5, d["power_factor"] / 100)
+    if created:
+        a["why"] = (f"Power factor averaged {float(d['pf'].mean()):.3f}, below 0.98. A better power factor lowers the "
+                    "kVA demand the bill charges for.")
+    # same minimum billing demand as the peak review: the contract share, or 75% of the highest demand seen
+    floor = max(f_min * cd, HIST_PCT * float(res["kpi"].get("peak") or 0)) if f_min > 0 else 0.0
+
+    def yearly(tgt):
+        new = np.where(d["pf"] < tgt, d["max_demand_kva"] * d["pf"] / tgt, d["max_demand_kva"])
+        old_b, new_b = np.maximum(d["max_demand_kva"], floor), np.maximum(new, floor)
+        return float((old_b - new_b).clip(lower=0).mean()) * rate * 12
+
+    lo, hi = yearly(PF_TARGETS[0]), yearly(PF_TARGETS[1])
+    if hi <= 0:
+        why_zero = ("the power factor is already at or above 0.98, so there is little left to gain"
+                    if (d["pf"] >= PF_TARGETS[0]).all() else
+                    "billed demand would not fall (it is set by the minimum billing demand)")
+        a["note"] = f"no penalty seen in the bills supplied; {why_zero}"
+        a["basis"], a["detail"] = "bill", ""
+        return                     # a newly made action is only added once it has a saving
+    kv = res["kpi"].get("kvar")
+    a.update(kind="annual", lo=lo, hi=hi, basis="bill",
+             note=(f"if the utility bills the recorded kVA demand; average power factor {float(d['pf'].mean()):.3f} today"
+                   + ("" if f_min > 0 else "; no minimum billing demand was entered, so the saving may be overstated")),
+             why=a["why"] + (f" Lifting it to {PF_TARGETS[0]} to {PF_TARGETS[1]} lowers the kVA demand the bill charges for."),
+             detail=(f"Recorded kVA demand falls in proportion to the power factor (real power stays the same). Per month "
+                     f"the lower billed demand is valued at {rate:g} per kVA, over {len(d)} month(s) with demand "
+                     f"and power factor, times 12.{f' About {kv:.0f} kVAr of capacitors is indicated.' if kv else ''} "
+                     "There is no kVAh saving because the bill is on kWh. Check how the utility sets billing demand "
+                     "before relying on this."))
+    if created:
+        res["actions"].append(a)
+    res.setdefault("assumptions", []).append(
+        "Power factor on a kWh-billed site: the saving is lower kVA demand charges, valued at the demand rate "
+        f"({rate:g} per kVA) with a minimum billing demand of {f_min * 100:.0f}% of the contract demand.")
 
 
 # ----------------------------- prompt payment discount -----------------------
@@ -322,7 +407,9 @@ def _peak(res, df, p, add):
 
 
 # ---------------------------- efficiency measures (assumed shares) ---------------
-def _efficiency(res, df, p, tv, unit, add):
+def _efficiency(res, df, p, tv, unit, add_):
+    def add(*a, **k):                       # these rest on typical load shares, not on the bills
+        return add_(*a, basis="assumed", **k)
     if tv.empty:
         return
     u = res["usage"]
@@ -404,15 +491,17 @@ def add_recommendations(res, df, p):
     t = res["totals"]
     spend_year = float(t["spend"] / t["n_priced"] * 12) if t.get("n_priced") else 0.0
 
-    def add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag="CHECK"):
+    def add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag="CHECK", basis="bill"):
         from_app = "Confirmed from bill" if tag == "OK" else "Needs verification"
         A.append(dict(title=title, why=why, tag=from_app, effort=effort, kind=kind, lo=lo, hi=hi,
-                      note=note, cost=cost, detail=(detail + (" " + caution if caution else "")).strip()))
+                      note=note, cost=cost, basis=basis, detail=(detail + (" " + caution if caution else "")).strip()))
 
     A[:] = [a for a in A if not a["title"].startswith("Evaluate a ")]       # replaced by the solar action below
-    A[:] = [a for a in A if not (a["title"].startswith("Raise the power factor") and a["kind"] == "none")]
+    if unit == "kVAh":      # the kVAh action below replaces it; on a kWh bill the action is kept and valued instead
+        A[:] = [a for a in A if not (a["title"].startswith("Raise the power factor") and a["kind"] == "none")]
     _solar(res, df, p, tv, unit, spend_year, add)
     _power_factor(res, df, p, tv, unit, add)
+    _power_factor_demand(res, df, p, unit)
     _peak(res, df, p, add)
     _ppd(res, df, p, add)
     _efficiency(res, df, p, tv, unit, add)
