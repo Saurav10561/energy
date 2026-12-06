@@ -202,6 +202,14 @@ def parse_consumption(p, out, notes):
         if mm:
             out["pct75_highest_md"] = float(mm.group(1))
             out["pct75_highest_md_month"] = mm.group(2)
+    if "pct75_highest_md" not in out:      # fallback: search the whole page text (OCR can split the row)
+        mm = re.search(r"(\d{2,4})\s*\(\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\)", txt, re.I)
+        if mm:
+            out["pct75_highest_md"] = float(mm.group(1))
+            out["pct75_highest_md_month"] = mm.group(2).upper()
+    if "pct75_highest_md" not in out:
+        notes.append("The '75% of highest demand in the previous 11 months' line was not found, so the "
+                     "minimum billing demand from past peaks is unknown. Type it into the table if the bill shows it.")
     recorded = None
     i = find_line(lines, r"except\s*A|Zone\)")
     if i is not None:
@@ -224,7 +232,7 @@ def parse_consumption(p, out, notes):
 def parse_charges(p, out, notes):
     lines = group_lines(p)
     LEFT_MAX = 303          # left table: label + amount, right table: credits
-    AMT = (225, LEFT_MAX)
+    AMT = (207, LEFT_MAX)      # the amount column starts near 206 pt; bills of Rs 40 lakh+ print 12+ characters
     specs = {
         "demand_charge": r"^Demand\s*Charges",
         "wheeling_charge": r"^Wheeling",
@@ -233,6 +241,7 @@ def parse_charges(p, out, notes):
         "fuel_adjustment": r"^FAC",
         "duty_tax": r"^Electricity\s*Duty",
         "tax_on_sale": r"^Tax\s*on\s*Sale",
+        "grid_support_charge": r"^Grid\s*Support",
         "excess_demand": r"^Charges\s*For\s*Excess",
         "tcs": r"^Tax\s*Collection",
         "total_current_charges": r"^TOTAL\s*CURRENT",
@@ -244,7 +253,7 @@ def parse_charges(p, out, notes):
             if re.search(rx, ltext(ln, 0, LEFT_MAX), re.I):
                 vals = numbers_in(ln, AMT[0], LEFT_MAX, decimals=2)
                 if key in ("total_current_charges", "late_fee"):
-                    vals = numbers_in(ln, 250, LEFT_MAX + 40, decimals=2)
+                    vals = numbers_in(ln, 207, LEFT_MAX + 40, decimals=2)
                 raw[key] = vals[-1] if vals else None
                 raw[key + "_line"] = ltext(ln, 0, LEFT_MAX)
                 break
@@ -273,6 +282,26 @@ def parse_charges(p, out, notes):
             ppd = v[0] if v else None
             break
     out["prompt_payment_discount"] = abs(ppd) if ppd else None
+    # other credits in the right-hand table: consumption rebates and the load factor incentive. Each may sit
+    # in the before-PPD or the after-PPD column, so every distinct non-zero value is kept as a candidate and
+    # reconcile() decides which one the bill total actually used.
+    for key, rx in (("incremental_rebate", r"Incremental"), ("bulk_rebate", r"Bulk\s*Consumption"),
+                    ("lf_incentive", r"Load\s*Factor\s*Incentive")):
+        for ln in lines:
+            t = ltext(ln, LEFT_MAX)
+            if re.search(rx, t, re.I):
+                m = re.search(r"@\s*(\d+\.\d+)", t)
+                rate_printed = float(m.group(1)) if m else None
+                if m and key == "incremental_rebate":
+                    out["rebate_rate"] = rate_printed
+                cands = []
+                for x in (abs(v) for v in numbers_in(ln, 400, decimals=2) if v != 0):
+                    if x < 1 or (rate_printed is not None and abs(x - rate_printed) < 1e-9):
+                        continue            # a per-unit rate printed in the label, not an amount
+                    if all(abs(x - c) > 0.005 for c in cands):
+                        cands.append(x)
+                raw[key + "_cands"] = cands
+                break
 
     # energy charge details: units, rate
     i = find_line(lines, r"ENERGY\s*CHARGE\s*DETAILS")
@@ -404,39 +433,42 @@ def reconcile(out, raw, notes, problems):
     total = raw.get("total_current_charges")
     excess = raw.get("excess_demand") or 0.0
     tcs = raw.get("tcs") or 0.0
+    grid = raw.get("grid_support_charge") or 0.0
 
-    def ed_formula(v):
+    def ed_formulas(v):
         base = (v["demand_charge"] + v["wheeling_charge"] + v["energy_charge"] + v["tod_charge"]
                 + v["fuel_adjustment"])
-        return round(base * (out.get("ed_pct") or 7.5) / 100, 2)
+        pct = out.get("ed_pct") or 7.5
+        return [round(base * pct / 100, 2), round((base + grid) * pct / 100, 2)]
 
-    def total_of(v):
-        return sum(v[k] for k in P) + excess + tcs
+    def total_of(v, cr):
+        return sum(v[k] for k in P) + grid + excess + tcs - sum(cr.values())
 
-    final, best = None, None
+    cr_keys = [k for k in ("incremental_rebate", "bulk_rebate", "lf_incentive") if raw.get(k + "_cands")]
+    cr_options = [raw[k + "_cands"] + [0.0] for k in cr_keys]     # a credit is in the total, or it is not
+    final, best, chosen_cr = None, None, {}
     keys = [k for k in C if P.get(k) is not None and abs(C[k] - P[k]) > TOL]
     missing = [k for k in P if P[k] is None and k in C]
     base_vals = {k: (P[k] if P[k] is not None else C.get(k)) for k in P}
     if all(v is not None for k, v in base_vals.items() if k != "duty_tax") and total is not None:
         cand_keys = keys + [k for k in missing if k not in keys]
-        for r in range(0, len(cand_keys) + 1):
-            for combo in itertools.combinations(cand_keys, r):
-                v = dict(base_vals)
-                for k in combo:
-                    v[k] = C[k]
-                if v.get("duty_tax") is None or abs((v["duty_tax"] or 0) - ed_formula(v)) > TOL:
-                    # electricity duty is derived from the other charges, so use the formula if the printed
-                    # value does not fit either
-                    alt = dict(v)
-                    alt["duty_tax"] = ed_formula(v)
-                    cands = [v, alt] if v.get("duty_tax") is not None else [alt]
-                else:
-                    cands = [v]
-                for cv in cands:
-                    if cv.get("duty_tax") is None:
-                        continue
-                    if abs(total_of(cv) - total) <= TOL:
-                        final, best = cv, combo
+        for assign in itertools.product(*cr_options):      # all credits counted is tried first
+            cr = dict(zip(cr_keys, assign))
+            for r in range(0, len(cand_keys) + 1):
+                for combo in itertools.combinations(cand_keys, r):
+                    v = dict(base_vals)
+                    for k in combo:
+                        v[k] = C[k]
+                    cands = [v] if v.get("duty_tax") is not None else []
+                    for f in ed_formulas(v):                # duty is derived from the other charges
+                        alt = dict(v)
+                        alt["duty_tax"] = f
+                        cands.append(alt)
+                    for cv in cands:
+                        if abs(total_of(cv, cr) - total) <= TOL:
+                            final, best, chosen_cr = cv, combo, cr
+                            break
+                    if final:
                         break
                 if final:
                     break
@@ -445,6 +477,7 @@ def reconcile(out, raw, notes, problems):
     if final is None:
         problems.append("Charges do not add up to the printed total; use the fallback reader or check the PDF.")
         final = {k: v for k, v in base_vals.items()}
+        chosen_cr = {k: raw[k + "_cands"][0] for k in cr_keys}
     else:
         for k in P:
             if P[k] is not None and abs(final[k] - P[k]) > TOL:
@@ -455,6 +488,13 @@ def reconcile(out, raw, notes, problems):
                              "from the bill's own formula.")
     for k in P:
         out[k] = final.get(k)
+    for k in cr_keys:      # credits are stored as negative amounts so that the line items add up to the total
+        used = chosen_cr.get(k, raw[k + "_cands"][0])
+        out[k] = -used if used else 0.0
+        if not used:
+            notes.append(f"{k.replace('_', ' ').title()} is printed on the bill but is not part of the current "
+                         "bill total, so it is left out of the line items.")
+    out["grid_support_charge"] = grid if raw.get("grid_support_charge") is not None else None
     out["excess_demand"], out["tcs"] = excess, tcs
     out["total_current_charges"] = total
     out["late_fee"] = raw.get("late_fee")
@@ -535,7 +575,9 @@ APP_COLS = ["month", "kwh", "kvah", "total_current_charges", "amount_payable", "
             "wheeling_charge", "energy_charge", "tod_charge", "fuel_adjustment", "duty_tax",
             "tax_on_sale", "excess_demand", "tcs", "prompt_payment_discount", "max_demand",
             "contract_demand", "billed_demand", "demand_rate", "energy_rate", "min_billing_pct",
-            "pct75_highest_md", "ed_pct", "demand_unit", "power_factor", "tariff_category", "source"]
+            "pct75_highest_md", "pct75_highest_md_month", "ed_pct", "grid_support_charge",
+            "incremental_rebate", "bulk_rebate", "lf_incentive", "rebate_rate",
+            "demand_unit", "power_factor", "tariff_category", "source"]
 
 
 def to_app_row(res):
