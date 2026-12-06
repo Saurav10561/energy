@@ -11,6 +11,8 @@ import math
 import numpy as np
 import pandas as pd
 
+from projection import project_one, project_series, backtest, _tables, METHOD_LABEL
+
 KB_AS_OF = "December 2026"
 
 # --------------------------------------------------------------------------------------------
@@ -203,6 +205,62 @@ def make_tools(get_res):
             out["gross_exposure_inr"] = gross * eur_to_inr
         return _clean(out)
 
+
+    def project_next_months(months: int = 6, change_pct: float = 0.0) -> dict:
+        """Month-by-month projection of units and bill amount for the next `months` (1 to 12) after the
+        latest bill. change_pct applies a user-stated change in activity. Returns low/mid/high per month and
+        the method used. Present as estimate ranges, never promises. The same numbers go into the PDF report."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        pj = project_series(r, months, change_pct)
+        if pj.empty:
+            return {"error": "No month has usable units, so a projection is not possible."}
+        rows = [{"month": x.month, "method": METHOD_LABEL[x.method],
+                 "units": {"low": x.units_low, "mid": x.units_mid, "high": x.units_high},
+                 "bill": {"low": x.bill_low, "mid": x.bill_mid, "high": x.bill_high}} for x in pj.itertuples()]
+        return _clean({"unit": r["unit"], "months": rows,
+                       "assumptions": ["Fixed and demand charges held at the latest bill; per-unit charges at the "
+                                       "latest rates; a tariff or fuel-adjustment change or a new demand peak "
+                                       "would move the figures.",
+                                       "Little history means a scenario, not a forecast; more bills narrow the range."]})
+
+    def project_month(target_month: str, change_pct: float = 0.0) -> dict:
+        """Projection for ONE specific future month (YYYY-MM, e.g. 2027-01): units and bill amount as
+        low/mid/high with the method named. Use project_next_months for several months."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        try:
+            pd.Period(str(target_month).strip(), freq="M")
+        except Exception:
+            return {"error": "Give the month as YYYY-MM, for example 2027-01."}
+        t, p = _tables(r["usage"])
+        if t.empty:
+            return {"error": "No month has usable units."}
+        x = project_one(t, p, str(target_month).strip(), change_pct)
+        return _clean({"unit": r["unit"], "month": x["month"], "method": METHOD_LABEL[x["method"]],
+                       "months_used": x["n_months"],
+                       "units": {"low": x["units_low"], "mid": x["units_mid"], "high": x["units_high"]},
+                       "bill": {"low": x["bill_low"], "mid": x["bill_mid"], "high": x["bill_high"]},
+                       "fixed_part_held_constant": x["fixed_held"]})
+
+    def check_forecast_reliability() -> dict:
+        """Back-test: hides each recent month, projects it from earlier months only, and compares with the
+        actual bill. Returns average error, how often the actual fell inside the range, and a Good/Fair/Weak
+        grade. Use when the user asks how accurate or reliable the projections are."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        bt = backtest(r)
+        if not bt["n_tests"]:
+            return {"tested_months": 0, "note": bt["note"]}
+        d = bt["rows"]
+        return _clean({"tested_months": bt["n_tests"], "avg_error_units_pct": bt["mape_units"],
+                       "avg_error_bill_pct": bt["mape_bill"], "actual_inside_range_pct": bt["in_range_pct"],
+                       "grade": bt["grade"], "note": bt["note"],
+                       "detail": d[["month", "predicted_units", "actual_units", "units_error_pct"]].to_dict("records")})
+
     def regulatory_lookup(topic: str) -> dict:
         """Look up India/EU rules relevant to an MSME: CBAM, CCTS (carbon credit trading scheme), BRSR and
         value-chain reporting, ZED certification, Energy Conservation Act / designated consumers / RCO.
@@ -219,7 +277,7 @@ def make_tools(get_res):
                 "reminder": "Rules change. Tell the user the as-of date and who to confirm with."}
 
     return [get_audit_overview, get_findings, get_recommendations, carbon_footprint, cbam_exposure,
-            regulatory_lookup]
+            project_next_months, project_month, check_forecast_reliability, regulatory_lookup]
 
 
 SYSTEM_PROMPT = f"""You are an energy and carbon-compliance assistant for Indian MSMEs (factories and small
@@ -236,6 +294,10 @@ HARD RULES
   a BEE-accredited energy auditor or a qualified advisor.
 - If a tool says an input is missing (grid emission factor, EU default value, exchange rate), ask the user for
   it. Ask one question at a time.
+- For any 'projected / expected / next month(s) / forecast' question, call project_next_months (several
+  months) or project_month (one month) and present the low-mid-high range with the method named. NEVER refuse a projection because history is short: give the
+  scenario range, label it a scenario, and say what extra bills would sharpen it. If asked how reliable the projections are, call
+  check_forecast_reliability and report the grade and the average error.
 - If no bills are loaded and the question is about their own consumption, tell them to upload bills in the
   'Read bills' tab. Rule questions need no bills.
 
