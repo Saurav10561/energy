@@ -9,6 +9,7 @@ import requests
 
 from msedcl_parser import parse_msedcl_pdf, to_app_row
 from recommendations import add_recommendations
+from chat_assistant import make_tools, SYSTEM_PROMPT
 
 NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", "contracted_kva",
             "power_factor", "total_current_charges", "fixed_charge", "demand_charge", "wheeling_charge",
@@ -704,6 +705,11 @@ def build_summary(res, ctx):
         rng = f"{cur} {hi:,.0f}" if abs(hi - lo) < 1 else f"{cur} {lo:,.0f} to {hi:,.0f}"
         s += (f" {len(A)} action(s) are recommended. The quantified ones could save roughly {rng} "
               "per year. These are estimates, may overlap with each other, and must be verified before acting.")
+        asm = [a for a in ann if a.get("basis") == "assumed"]
+        if asm:
+            alo, ahi = sum(a["lo"] or 0 for a in asm), sum(a["hi"] for a in asm)
+            s += (f" Of this, {cur} {alo:,.0f} to {ahi:,.0f} rests on typical load shares rather than "
+                  "measured data and should be confirmed by sub-metering before it is relied on.")
     elif A:
         s += (f" {len(A)} action(s) are recommended, but a saving could not be quantified with the "
               "data supplied.")
@@ -930,7 +936,7 @@ def build_pdf(res, ctx, summary, params):
             rows.append([P(i, cell), P(a["title"], cell), P(a["why"], cell), P(fmt_saving(a, cur), cell),
                          P(f"{cur} {c:,.0f}" if c > 0 else "-", cell), P(payback_text(a, c), cell),
                          P(a["effort"], cell), P("Confirmed" if a["tag"] == OK else "Verify first", cell)])
-        S += [KeepTogether([rec_head, table(rows, [0.6 * cm, 2.5 * cm, 4.3 * cm, 2.8 * cm, 2.0 * cm, 1.9 * cm, 1.5 * cm, 1.4 * cm])])]
+        S += [KeepTogether([rec_head, table(rows, [0.8 * cm, 2.5 * cm, 4.0 * cm, 2.8 * cm, 2.0 * cm, 1.9 * cm, 1.5 * cm, 1.5 * cm])])]
         S += [P("Cost is the implementation estimate entered by the preparer; '-' means not yet estimated. "
                 "Payback is shown only for savings that recur every year.", small)]
         inv = [(a, costs.get(a["title"]) or a.get("cost") or 0) for a in A]
@@ -989,7 +995,7 @@ def build_pdf(res, ctx, summary, params):
             notes.append(f"Tariff input used: {lab} = {params[k]}.")
     if cov["n_dem"] > cov["n_dem_exact"]:
         notes.append("Some demand values were read from bill charts and are approximate (to the nearest 5 kVA).")
-    if params.get("pf_target"):
+    if params.get("pf_target") and not K.get("kvar_to_099"):
         notes.append(f"Capacitor sizing uses a power factor target of {params['pf_target']}. Demand is treated "
                      "as kVA unless the bill says kW.")
     if params.get("emission"):
@@ -1029,7 +1035,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(page_title="Energy Audit Dashboard", layout="wide")
-st.title("Energy Audit Dashboard")
+st.title("Energy Assistant for MSMEs")
 st.session_state.setdefault("gen", 0)
 
 
@@ -1163,6 +1169,7 @@ def show_audit(df):
         return
     res = extend(res, df, params)
     res = add_recommendations(res, df, params)
+    st.session_state["last_res"] = res
     params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct")}}
     for w in res["warnings"]:
         st.warning(w)
@@ -1268,7 +1275,58 @@ def show_audit(df):
                 st.error("Gemini quota used up. Try again later." if is_quota_error(e) else f"AI notes failed: {e}")
 
 
-tab1, tab2 = st.tabs(["1. Read bills", "2. Audit"])
+
+STARTERS = ["Where is my bill money going?", "What are my top 3 savings actions?",
+            "Does CBAM affect me as an exporter?", "Is my plant under CCTS?"]
+
+
+def chat_turn(client, history, text):
+    """One user turn. Gemini calls the tools itself (automatic function calling) and answers in words."""
+    tools = make_tools(lambda: st.session_state.get("last_res"))
+    contents = [types.Content(role=m["role"], parts=[types.Part.from_text(text=m["text"])]) for m in history]
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+    r = client.models.generate_content(
+        model=GEMINI_MODEL, contents=contents,
+        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, tools=tools, temperature=0.2))
+    return (r.text or "").strip() or "I could not produce an answer. Please rephrase the question."
+
+
+def render_chat():
+    st.session_state.setdefault("chat", [])
+    if st.session_state.get("last_res") is None:
+        st.info("Bills are not loaded yet, so I can answer rule questions (CBAM, CCTS, BRSR, ZED) but not "
+                "questions about your own consumption. Upload bills in 'Read bills', then open 'Audit' once.")
+    for m in st.session_state["chat"]:
+        with st.chat_message("assistant" if m["role"] == "model" else "user"):
+            st.markdown(m["text"])
+    picked = None
+    if not st.session_state["chat"]:
+        st.caption("Try one of these:")
+        for q in STARTERS:
+            if st.button(q, key="starter_" + q):
+                picked = q
+    typed = st.chat_input("Ask about your bills, savings, carbon or compliance")
+    text = typed or picked
+    if not text:
+        return
+    with st.chat_message("user"):
+        st.markdown(text)
+    client = gemini_client()
+    if client is None:
+        return
+    with st.chat_message("assistant"):
+        try:
+            with st.spinner("Thinking..."):
+                ans = chat_turn(client, st.session_state["chat"][-20:], text)
+        except Exception as e:
+            ans = ("The AI quota is used up. Try again in a few minutes." if is_quota_error(e)
+                   else f"Something went wrong: {e}")
+        st.markdown(ans)
+    st.session_state["chat"] += [{"role": "user", "text": text}, {"role": "model", "text": ans}]
+    st.rerun()
+
+
+tab_chat, tab1, tab2 = st.tabs(["Chat", "1. Read bills", "2. Audit"])
 
 with tab1:
     st.caption("Upload bill PDFs or photos. MSEDCL PDFs are read directly with no AI call; anything else "
@@ -1369,3 +1427,6 @@ with tab2:
         st.info("Read some bills or upload a CSV in the first tab to start.")
     else:
         show_audit(audit_df)
+
+with tab_chat:
+    render_chat()
