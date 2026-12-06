@@ -1,0 +1,420 @@
+"""
+recommendations.py - specific, costed recommendations for the Bill-Based Energy Review.
+
+Every number comes from the client's own bills plus a few plainly stated assumptions. Nothing here
+calls an AI model: the AI (if used at all) only polishes wording afterwards. Each recommendation
+carries: a plain-language reason (`why`), a low/high yearly saving, an optional cost, a note with the
+assumption behind the range, and a `detail` paragraph that shows the arithmetic.
+
+Usage (after analyze() and extend()):
+    from recommendations import add_recommendations
+    res = add_recommendations(res, df, params)
+
+Extra params read (all optional):
+    lat, lon        site coordinates; needed for the automatic solar recommendation (0 = not set)
+    roof_sqm        shadow-free roof area; caps the solar size (0 = unknown)
+    site_type       "Factory" (default) or anything else; the compressed-air and motor/VFD
+                    recommendations are only made for factories
+    solar_kwp, solar_yield, solar_cost   manual solar override (kWp, kWh per kWp per year, cost per kWp)
+"""
+import functools
+import time
+
+import numpy as np
+import pandas as pd
+import requests
+
+HIST_PCT = 0.75            # MSEDCL: 75% of the highest demand in the preceding 11 months
+DEFAULT_SOLAR_COST = 42000.0   # per kWp, planning assumption - get vendor quotes
+FALLBACK_YIELD = 1400.0    # kWh per kWp per year if live solar data cannot be loaded
+SQM_PER_KWP = 10.0         # roof area per kWp
+DAY_B_SHARE = 0.5          # share of zone B (06:00-09:00) that solar can serve
+NO_ZONE_DAY_SHARE = 0.45   # share of units used 06:00-17:00 when the bill has no time-of-day zones
+GEN_HAIRCUT = 0.90         # low case: soiling, outages, weekly-off days
+PF_TARGETS = (0.98, 0.99)
+ORDER = {"annual": 0, "oneoff": 1, "none": 2}
+
+# typical shares for factories; shown to the client as assumptions and replaced by sub-metering
+AIR = dict(share=(0.12, 0.18), leak=0.25, fix=(0.60, 0.80))
+LIGHT = dict(share=(0.04, 0.06), saving=(0.40, 0.60))
+MOTOR = dict(share=(0.15, 0.25), saving=(0.15, 0.25))
+
+_FAILED = {}               # (lat, lon) -> time of last failed solar-data call
+
+
+# ------------------------------- solar data -------------------------------
+@functools.lru_cache(maxsize=32)
+def _pvgis(lat, lon):
+    """Monthly kWh per kWp from the EU PVGIS service (free, no key), tilt chosen by PVGIS."""
+    r = requests.get("https://re.jrc.ec.europa.eu/api/v5_2/PVcalc",
+                     params={"lat": lat, "lon": lon, "peakpower": 1, "loss": 14,
+                             "optimalangles": 1, "outputformat": "json"}, timeout=20)
+    r.raise_for_status()
+    monthly = [float(x["E_m"]) for x in r.json()["outputs"]["monthly"]["fixed"]]
+    if len(monthly) != 12 or sum(monthly) <= 0:
+        raise ValueError("unexpected PVGIS response")
+    return tuple(monthly)
+
+
+def solar_profile(lat, lon, fetch=None, user_annual=0.0):
+    """-> (12 monthly kWh per kWp, short source text)."""
+    monthly, src = None, ""
+    if lat and lon:
+        key = (round(float(lat), 2), round(float(lon), 2))
+        if time.time() - _FAILED.get(key, 0) > 600:        # do not retry a dead service on every rerun
+            try:
+                monthly = list((fetch or _pvgis)(*key))
+                src = f"PVGIS solar data for {key[0]:.2f}, {key[1]:.2f} ({sum(monthly):,.0f} kWh per kWp per year)"
+            except Exception:
+                _FAILED[key] = time.time()
+    if monthly is None:
+        monthly = [FALLBACK_YIELD / 12] * 12
+        src = (f"a default yield of {FALLBACK_YIELD:,.0f} kWh per kWp per year "
+               "(live solar data for the site could not be loaded)")
+    if user_annual and user_annual > 0:
+        monthly = [m * user_annual / sum(monthly) for m in monthly]
+        src = f"the yield of {user_annual:,.0f} kWh per kWp per year entered by the preparer"
+    return monthly, src
+
+
+# ----------------------------- per-unit values ------------------------------
+def _f(r, k):
+    v = r.get(k)
+    return float(v) if v is not None and pd.notna(v) else np.nan
+
+
+def tariff_values(df, p, unit):
+    """What one unit avoided on the bill is worth, month by month, from the bill's own lines.
+
+    v_avg  : energy + wheeling + FAC + average TOD adjustment, grossed up for electricity duty,
+             plus tax on sale per kWh. Value of a unit saved at an average hour.
+    v_c    : same but with the daytime (zone C) rate instead of the average TOD adjustment,
+             excluding tax on sale. Solar units are daytime units, so they lose the zone C rebate.
+    tax    : tax on sale per kWh (billed on kWh, not kVAh).
+    """
+    rows = []
+    for _, r in df.iterrows():
+        bu = _f(r, "kvah") if unit == "kVAh" else _f(r, "units")
+        if not bu > 0:
+            bu = _f(r, "units")
+        if not bu > 0:
+            continue
+        kwh = _f(r, "kwh")
+        e_ch = _f(r, "energy_charge")
+        itemised = pd.notna(e_ch) and pd.notna(_f(r, "wheeling_charge"))
+        e = e_ch / bu if pd.notna(e_ch) else float(p.get("energy_rate") or 0)
+        w = _f(r, "wheeling_charge") / bu if pd.notna(_f(r, "wheeling_charge")) else 0.0
+        fac = _f(r, "fuel_adjustment") / bu if pd.notna(_f(r, "fuel_adjustment")) else 0.0
+        tod = _f(r, "tod_charge") / bu if pd.notna(_f(r, "tod_charge")) else 0.0
+        ed = (_f(r, "ed_pct") if pd.notna(_f(r, "ed_pct")) else 0.0) / 100
+        tax = _f(r, "tax_on_sale") / (kwh if kwh > 0 else bu) if pd.notna(_f(r, "tax_on_sale")) else 0.0
+        c = _f(r, "tod_c_rate")
+        c = c if pd.notna(c) else tod
+        rows.append(dict(month=r["month"], bu=bu, kwh=kwh, kvah=_f(r, "kvah"),
+                         v_avg=(e + w + fac + tod) * (1 + ed) + tax,
+                         v_kvah=(e + w + fac + tod) * (1 + ed),
+                         v_c=(e + w + fac + c) * (1 + ed), tax=tax, itemised=bool(itemised)))
+    return pd.DataFrame(rows)
+
+
+def _pf_row(r):
+    kwh, kvah = _f(r, "kwh"), _f(r, "kvah")
+    if kwh > 0 and kvah > 0 and kwh <= kvah:
+        return kwh / kvah
+    pf = _f(r, "power_factor")
+    return pf if 0 < pf <= 1 else 0.97
+
+
+def _rng(lo, hi, decimals=0):
+    f = f"{{:,.{decimals}f}}"
+    return f.format(lo) if abs(hi - lo) < 10 ** -decimals else f"{f.format(lo)} to {f.format(hi)}"
+
+
+# -------------------------------- solar ------------------------------------
+def _solar(res, df, p, tv, unit, spend_year, add):
+    lat, lon = p.get("lat") or 0, p.get("lon") or 0
+    user_kwp = float(p.get("solar_kwp") or 0)
+    if not (lat and lon) and not user_kwp:
+        res.setdefault("hints", []).append(
+            "Enter the site latitude and longitude (Site location section) to get an automatic, "
+            "location-based rooftop solar recommendation.")
+        return
+    u = df[df["units"] > 0]
+    if u.empty or tv.empty:
+        return
+    Y, ysrc = solar_profile(lat, lon, user_annual=float(p.get("solar_yield") or 0))
+
+    day_kwh = {}
+    for _, r in u.iterrows():
+        zc, zb = _f(r, "tod_c_units"), _f(r, "tod_b_units")
+        day_units = zc + DAY_B_SHARE * (zb if pd.notna(zb) else 0) if pd.notna(zc) else r["units"] * NO_ZONE_DAY_SHARE
+        pf = _pf_row(r) if unit == "kVAh" else 1.0
+        day_kwh[int(str(r["month"])[5:7])] = day_units * pf
+    avg_day = float(np.mean(list(day_kwh.values())))
+    has_zones = u["tod_c_units"].notna().any()
+
+    if user_kwp:
+        kwp = user_kwp
+    else:
+        fit = GEN_HAIRCUT * min(v / Y[m - 1] for m, v in day_kwh.items())
+        caps = []
+        if p.get("roof_sqm"):
+            caps.append(float(p["roof_sqm"]) / SQM_PER_KWP)
+        cd = res["kpi"].get("contract")
+        if cd:
+            caps.append(float(cd))
+        kwp = min([fit] + caps)
+        kwp = float(int(kwp // 5 * 5))
+    if kwp < 5:
+        res.setdefault("hints", []).append("The daytime load or roof area is too small for a worthwhile rooftop system.")
+        return
+
+    gen_m = {m: kwp * Y[m - 1] for m in range(1, 13)}
+    used_m = {m: min(gen_m[m], day_kwh.get(m, avg_day)) for m in range(1, 13)}
+    gen_y, used_y = sum(gen_m.values()), sum(used_m.values())
+    s_avg = used_y / 12
+
+    if unit == "kVAh":
+        fs = []
+        for _, r in u.iterrows():
+            kw, kv = _f(r, "kwh"), _f(r, "kvah")
+            if kw > 0 and kv > 0 and s_avg > 0:
+                kvarh = np.sqrt(max(kv ** 2 - kw ** 2, 0.0))
+                after = np.sqrt(max(kw - s_avg, 0.0) ** 2 + kvarh ** 2)
+                fs.append(min(1.0, max(0.0, (kv - after) / s_avg)))
+        f = float(np.mean(fs)) if fs else 1.0
+    else:
+        f = 1.0
+    per = lambda vc, tax: f * vc + tax
+    p_mid, p_lo, p_hi = (per(tv["v_c"].mean(), tv["tax"].mean()), per(tv["v_c"].min(), tv["tax"].min()),
+                         per(tv["v_c"].max(), tv["tax"].max()))
+    mid, lo, hi = used_y * p_mid, GEN_HAIRCUT * used_y * p_lo, used_y * p_hi
+
+    cpk = float(p.get("solar_cost") or 0) or DEFAULT_SOLAR_COST
+    cost = kwp * cpk
+    share = mid / spend_year * 100 if spend_year else 0
+    fully = used_y / gen_y * 100
+    itemised = bool(tv["itemised"].all())
+    why = (f"Your plant draws about {avg_day:,.0f} kWh a month in daylight hours, so a {kwp:g} kWp roof system "
+           f"(about {kwp * SQM_PER_KWP:,.0f} sq m of shadow-free roof) can feed the factory directly instead of "
+           f"exporting. At this site it should generate about {gen_y:,.0f} kWh a year, and {fully:.0f}% of that "
+           f"replaces grid units. Each unit it replaces saves about {p_lo:.2f} to {p_hi:.2f} on your bill, after the "
+           f"daytime rebate you give up. That is roughly {share:.0f}% of your yearly bill.")
+    detail = (f"Size: the smallest month's daytime use ({'zones B and C' if has_zones else 'an assumed 45% of units'}) "
+              f"divided by the monthly yield, times {GEN_HAIRCUT:.0%}, rounded down to {kwp:g} kWp"
+              f"{', and kept within the roof area and contract demand' if not user_kwp else ' (size entered by the preparer)'}. "
+              f"Generation: {gen_y:,.0f} kWh a year from {ysrc}; {used_y:,.0f} kWh of it is used on site and exports are valued at zero. "
+              f"Value of a solar unit: energy + wheeling + fuel adjustment + the zone C rate, plus electricity duty, "
+              f"giving {tv['v_c'].min():.2f} to {tv['v_c'].max():.2f} per kVAh"
+              f"{f', of which solar offsets {f:.2f} kVAh per kWh because the reactive load stays on the grid' if unit == 'kVAh' else ''}, "
+              f"plus tax on sale of {tv['tax'].mean():.2f} per kWh. Low case also takes {1 - GEN_HAIRCUT:.0%} off generation. "
+              f"Cost: {cpk:,.0f} per kWp is a planning figure, before subsidy, depreciation or financing; get 2 to 3 vendor quotes.")
+    note = (f"uses {ysrc}; energy used on site only" +
+            ("" if itemised else "; bill line items were missing, so valued at the energy charge only"))
+    add(f"Install about {kwp:g} kWp of rooftop solar", why, "Medium", "annual", lo, hi, note, cost, detail,
+        "Check the utility's net-metering or captive rules, roof strength and shading, and what happens to Sunday and holiday output, before ordering.")
+    res["kpi"]["solar_kwp"] = kwp
+    res["kpi"]["solar_gen"] = gen_y
+    res.setdefault("assumptions", []).append(
+        f"Solar: {kwp:g} kWp sized to daytime use; yield from {ysrc}; cost {cpk:,.0f} per kWp is a planning "
+        "assumption (before subsidy, depreciation and financing); exports are valued at zero; the low case "
+        f"takes {1 - GEN_HAIRCUT:.0%} off generation for soiling, outages and weekly-off days.")
+
+
+# --------------------------- power factor (kVAh billing) ----------------------
+def _power_factor(res, df, p, tv, unit, add):
+    if unit != "kVAh":
+        return
+    d = df[(df["kwh"] > 0) & (df["kvah"] > 0)].copy()
+    if d.empty or tv.empty:
+        return
+    d["pf"] = d["kwh"] / d["kvah"]
+    pf_avg = float(d["pf"].mean())
+    if pf_avg >= PF_TARGETS[1] - 0.005 or any("power factor" in a["title"].lower() and a["kind"] == "annual"
+                                              for a in res["actions"]):
+        return
+    v = float(tv["v_kvah"].mean())
+    sav = []
+    for tgt in PF_TARGETS:
+        saved = (d["kvah"] - np.where(d["pf"] < tgt, d["kwh"] / tgt, d["kvah"])).clip(lower=0)
+        sav.append(float(saved.mean()))
+    lo, hi = sav[0] * v * 12, sav[1] * v * 12
+    kvar_txt = ""
+    w = d.dropna(subset=["max_demand_kva"])
+    if len(w):
+        r = w.loc[w["pf"].idxmin()]
+        kw = r["max_demand_kva"] * r["pf"]
+        kvar = kw * (np.tan(np.arccos(r["pf"])) - np.tan(np.arccos(PF_TARGETS[1])))
+        kvar_txt = f" The worst month ({r['month']}) points to roughly {kvar:.0f} kVAr of capacitors."
+        res["kpi"]["kvar"] = float(kvar)
+    why = (f"Your power factor averaged {pf_avg:.3f}. You are billed on kVAh, so every unit of reactive power the "
+           f"machines draw is paid for like real energy. Lifting it to 0.98 to 0.99 removes about {sav[0]:,.0f} to "
+           f"{sav[1]:,.0f} billed units a month.{kvar_txt} Check the capacitor bank and its controller first; "
+           "a bank with failed steps or a faulty controller is a common cause.")
+    detail = (f"Billed units today = kWh / power factor. At a power factor of {PF_TARGETS[0]} and {PF_TARGETS[1]} the "
+              f"billed units fall by {sav[0]:,.0f} and {sav[1]:,.0f} a month on average over {len(d)} bill(s). Each "
+              f"billed unit is worth {v:.2f} (energy + wheeling + FAC + TOD, plus electricity duty); tax on sale is "
+              "charged on kWh so it does not change.")
+    add("Lift the power factor to 0.99 (fix or add capacitors)", why, "Medium", "annual", lo, hi,
+        f"average power factor {pf_avg:.3f} today; ask the capacitor vendor for a quote", None, detail,
+        "Use detuned reactors if the plant has drives or other harmonic loads.")
+    res.setdefault("assumptions", []).append(
+        f"Power factor: savings are billed kVAh avoided at {PF_TARGETS[0]} to {PF_TARGETS[1]}; capacitor size is indicative and "
+        "should be confirmed with a power analyzer.")
+
+
+# ----------------------------- prompt payment discount -----------------------
+def _ppd(res, df, p, add):
+    s = df["prompt_payment_discount"].dropna()
+    s = s[s > 0]
+    if s.empty:
+        return
+    yr = float(s.mean()) * 12
+    add("Pay every bill by the early date to keep the prompt-payment discount",
+        f"Every bill offers a discount of about {s.mean():,.0f} for paying early, which is {yr:,.0f} a year. The early "
+        "date is usually about a week after the bill date, well before the due date. Put it in the payment calendar "
+        "or set up a standing payment so it is never missed.",
+        "Low", "annual", 0.0, yr, "already earned if the client pays early every month", None,
+        f"Average discount {s.mean():,.0f} over {len(s)} bill(s), times 12. The saving is zero if the client already "
+        "pays by the early date every month.", "", tag="OK")
+
+
+# --------------------------------- peak demand --------------------------------
+def _peak(res, df, p, add):
+    K = res["kpi"]
+    rate, pct = p.get("demand_rate") or 0, p.get("min_pct") or 0
+    obs = df["max_demand_kva"].dropna()
+    if not (rate > 0 and pct > 0 and len(obs) and K.get("contract") and K.get("peak")):
+        return
+    f_min, cd, peak = pct / 100, K["contract"], K["peak"]
+    review = K["util"] < 75
+    cd_ref = peak * 1.10 if review else cd
+    floor = max(f_min * cd_ref, HIST_PCT * peak)
+    recs = list(obs.astype(float))
+
+    def yearly(cut):
+        return float(np.mean([max(0.0, max(r, floor) - max(r * (1 - cut), floor)) for r in recs])) * rate * 12
+
+    lo, hi = yearly(0.10), yearly(0.20)
+    if hi < 1:
+        return
+    per10 = 10 * rate * 12
+    recent = df[df["max_demand_kva"].notna()].sort_values("month")
+    jump = ""
+    if len(recent) >= 2 and recent["max_demand_kva"].iloc[-1] > 1.2 * recent["max_demand_kva"].iloc[-2]:
+        jump = (f" The latest peak of {recent['max_demand_kva'].iloc[-1]:.0f} kVA in {recent['month'].iloc[-1]} was up "
+                f"from {recent['max_demand_kva'].iloc[-2]:.0f} the month before, so find the cause first.")
+    why = (f"Today the bill charges you for at least {pct:.0f}% of the {cd:.0f} kVA contract, so shaving the peak "
+           "saves nothing yet. " if review else "") + \
+          (f"Once the contract demand is lowered, the peak becomes the number you pay for, and every 10 kVA removed is "
+           f"worth {per10:,.0f} a year ({rate:g} x 12 x 10). Stagger the starts of the largest motors and furnaces, "
+           f"and set a maximum-demand alarm or controller just under the target.{jump}")
+    detail = (f"After a contract-demand review the minimum billing demand would be about {floor:.0f} kVA. Cutting each "
+              f"month's recorded demand by 10% to 20% (never below that minimum) and averaging over {len(recs)} month(s) "
+              f"gives the range. Each kVA is billed at {rate:g} a month. This comes on top of the "
+              "contract-demand saving and only after that change is made.")
+    add("Cap the demand peak (staggered starts, demand controller)", why, "Medium", "annual", lo, hi,
+        "only after the contract demand is lowered; assumes a 10% to 20% cut in the peak", None, detail,
+        "Log the main incomer for 1 to 2 weeks to see which loads start together.")
+    res["actions"][:] = [a for a in res["actions"] if not a["title"].startswith("Find out what causes the demand peak")]
+    res.setdefault("assumptions", []).append(
+        "Peak control: assumes a 10% to 20% cut in recorded demand and that the contract demand is first reviewed.")
+
+
+# ---------------------------- efficiency measures (assumed shares) ---------------
+def _efficiency(res, df, p, tv, unit, add):
+    if tv.empty:
+        return
+    u = res["usage"]
+    units_year = float(u["units"].mean()) * 12
+    if units_year < 100000:
+        return
+    v = float(tv["v_avg"].mean())
+    factory = str(p.get("site_type") or "Factory").lower().startswith("fact")
+    entered = ""
+    m = p.get("measures")
+    if m is not None and len(m):
+        entered = " ".join(str(x).lower() for x in m.get("measure", pd.Series(dtype=object)).dropna())
+
+    def has(*words):
+        return any(w in entered for w in words)
+
+    def band(share, saving):
+        return units_year * share[0] * saving[0], units_year * share[1] * saving[1]
+
+    made = False
+    if factory and not has("compress", "air leak"):
+        lo_u, hi_u = units_year * AIR["share"][0] * AIR["leak"] * AIR["fix"][0], \
+            units_year * AIR["share"][1] * AIR["leak"] * AIR["fix"][1]
+        add("Find and fix compressed-air leaks",
+            f"Compressors typically take {AIR['share'][0]:.0%} to {AIR['share'][1]:.0%} of a factory's electricity, and "
+            f"about {AIR['leak']:.0%} of the air leaks out of pipes and fittings. A one-day ultrasonic leak survey and "
+            f"repairs could save {lo_u:,.0f} to {hi_u:,.0f} units a year. Also lower the pressure setting if the "
+            "machines allow it: each 1 bar saves about 6% of compressor power.",
+            "Low", "annual", lo_u * v, hi_u * v,
+            "assumes compressors use 12% to 18% of units; confirm with sub-metering", None,
+            f"Units a year ({units_year:,.0f}) x compressor share x {AIR['leak']:.0%} leakage x {AIR['fix'][0]:.0%} to "
+            f"{AIR['fix'][1]:.0%} recoverable, each unit worth {v:.2f}.", "")
+        made = True
+    if not has("led", "light"):
+        lo_u, hi_u = band(LIGHT["share"], LIGHT["saving"])
+        add("Replace old lighting with LED and add controls",
+            f"Lighting is typically {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%} of a factory's units, and LED "
+            f"high-bay fittings with daylight and occupancy controls cut that by {LIGHT['saving'][0]:.0%} to "
+            f"{LIGHT['saving'][1]:.0%}. That is {lo_u:,.0f} to {hi_u:,.0f} units a year. Start with the fittings that "
+            "burn more than 10 hours a day.",
+            "Low", "annual", lo_u * v, hi_u * v,
+            "assumes lighting uses 4% to 6% of units; count the fittings to firm this up", None,
+            f"Units a year x lighting share x LED saving, each unit worth {v:.2f}.", "")
+        made = True
+    if factory and not has("vfd", "motor", "ie3", "drive"):
+        lo_u, hi_u = band(MOTOR["share"], MOTOR["saving"])
+        add("Fit VFDs and IE3 motors on fans, pumps and blowers",
+            f"Fans, pumps and blowers typically use {MOTOR['share'][0]:.0%} to {MOTOR['share'][1]:.0%} of a factory's "
+            f"electricity, and a variable-frequency drive or a high-efficiency motor saves {MOTOR['saving'][0]:.0%} to "
+            f"{MOTOR['saving'][1]:.0%} on loads that do not run at full speed all day. That is {lo_u:,.0f} to "
+            f"{hi_u:,.0f} units a year. Begin with motors above 15 kW that run throttled or on-off.",
+            "Medium", "annual", lo_u * v, hi_u * v,
+            "assumes these loads use 15% to 25% of units; confirm with sub-metering", None,
+            f"Units a year x load share x drive saving, each unit worth {v:.2f}.", "")
+        made = True
+    if made:
+        add("Sub-meter the biggest loads" if not factory else "Sub-meter the three biggest loads",
+            ("The estimates above rest on typical load shares. Fitting energy meters on the compressor room, the "
+             "main motor feeders and the lighting circuit for one month replaces those assumptions with measured "
+             "numbers and shows which to do first.") if factory else
+            ("The lighting estimate rests on a typical load share. Fitting an energy meter on the lighting circuit "
+             "and the largest equipment feeders for one month replaces that assumption with measured numbers."),
+            "Low", "none", None, None, "enabler for the savings above; needs a quote for meters", None,
+            "No saving is claimed for this action itself.", "")
+        res.setdefault("assumptions", []).append(
+            f"Efficiency measures use typical factory load shares (compressed air {AIR['share'][0]:.0%} to {AIR['share'][1]:.0%}, "
+            f"lighting {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%}, fans, pumps and blowers {MOTOR['share'][0]:.0%} to "
+            f"{MOTOR['share'][1]:.0%} of units) and are not measured; each unit saved is valued at {v:.2f}, the all-in "
+            "price of an average-hour unit on the bills. Sub-metering replaces these shares with measured values.")
+
+
+# ----------------------------------- entry point -----------------------------------
+def add_recommendations(res, df, p):
+    """Adds the specific recommendations to res["actions"] (and res["assumptions"], res["hints"])."""
+    A, unit = res["actions"], res["unit"]
+    p = {**res["params"], **{k: v for k, v in p.items() if k not in ("energy_rate", "demand_rate", "min_pct")}}
+    res["assumptions"], res["hints"] = [], []
+    tv = tariff_values(df, p, unit)
+    t = res["totals"]
+    spend_year = float(t["spend"] / t["n_priced"] * 12) if t.get("n_priced") else 0.0
+
+    def add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag="CHECK"):
+        from_app = "Confirmed from bill" if tag == "OK" else "Needs verification"
+        A.append(dict(title=title, why=why, tag=from_app, effort=effort, kind=kind, lo=lo, hi=hi,
+                      note=note, cost=cost, detail=(detail + (" " + caution if caution else "")).strip()))
+
+    A[:] = [a for a in A if not a["title"].startswith("Evaluate a ")]       # replaced by the solar action below
+    A[:] = [a for a in A if not (a["title"].startswith("Raise the power factor") and a["kind"] == "none")]
+    _solar(res, df, p, tv, unit, spend_year, add)
+    _power_factor(res, df, p, tv, unit, add)
+    _peak(res, df, p, add)
+    _ppd(res, df, p, add)
+    _efficiency(res, df, p, tv, unit, add)
+    A.sort(key=lambda a: (ORDER[a["kind"]], -(a["hi"] or 0)))
+    return res
