@@ -121,10 +121,12 @@ def tariff_values(df, p, unit):
         tax = _f(r, "tax_on_sale") / (kwh if kwh > 0 else bu) if pd.notna(_f(r, "tax_on_sale")) else 0.0
         c = _f(r, "tod_c_rate")
         c = c if pd.notna(c) else tod
+        # a unit saved above the reference level also loses the consumption rebate paid on it
+        rb = float(p.get("rebate_rate") or 0.0) if _f(r, "incremental_rebate") < 0 else 0.0
         rows.append(dict(month=r["month"], bu=bu, kwh=kwh, kvah=_f(r, "kvah"),
-                         v_avg=(e + w + fac + tod) * (1 + ed) + tax,
-                         v_kvah=(e + w + fac + tod) * (1 + ed),
-                         v_c=(e + w + fac + c) * (1 + ed), tax=tax, itemised=bool(itemised)))
+                         v_avg=(e + w + fac + tod) * (1 + ed) + tax - rb,
+                         v_kvah=(e + w + fac + tod) * (1 + ed) - rb,
+                         v_c=(e + w + fac + c) * (1 + ed) - rb, tax=tax, rebate=rb, itemised=bool(itemised)))
     return pd.DataFrame(rows)
 
 
@@ -288,16 +290,9 @@ def _power_factor_demand(res, df, p, unit):
     if unit == "kVAh":
         return
     pfa = [a for a in res["actions"] if a["title"].startswith("Raise the power factor") and a["kind"] == "none"]
-    other_pf = any("power factor" in a["title"].lower() for a in res["actions"] if a not in pfa)
-    created = False
-    if pfa:
-        a = pfa[0]
-    elif other_pf:                 # a penalty-based action already covers it
+    if not pfa:
         return
-    else:                          # power factor between 0.90 and 0.98: the main analysis made no action; make one only if it can be valued
-        a = dict(title="Raise the power factor (capacitor bank / APFC panel)", why="", tag="Needs verification",
-                 effort="Medium", kind="none", lo=None, hi=None, note="", cost=None, basis="bill", detail="")
-        created = True
+    a = pfa[0]
     d = df[df["power_factor"].notna() & df["max_demand_kva"].notna()].copy()
     rate = float(p.get("demand_rate") or 0)
     f_min = float(p.get("min_pct") or 0) / 100
@@ -312,11 +307,7 @@ def _power_factor_demand(res, df, p, unit):
         a["basis"], a["detail"] = "bill", ""
         return
     d["pf"] = d["power_factor"].where(d["power_factor"] <= 1.5, d["power_factor"] / 100)
-    if created:
-        a["why"] = (f"Power factor averaged {float(d['pf'].mean()):.3f}, below 0.98. A better power factor lowers the "
-                    "kVA demand the bill charges for.")
-    # same minimum billing demand as the peak review: the contract share, or 75% of the highest demand seen
-    floor = max(f_min * cd, HIST_PCT * float(res["kpi"].get("peak") or 0)) if f_min > 0 else 0.0
+    floor = f_min * cd
 
     def yearly(tgt):
         new = np.where(d["pf"] < tgt, d["max_demand_kva"] * d["pf"] / tgt, d["max_demand_kva"])
@@ -325,24 +316,18 @@ def _power_factor_demand(res, df, p, unit):
 
     lo, hi = yearly(PF_TARGETS[0]), yearly(PF_TARGETS[1])
     if hi <= 0:
-        why_zero = ("the power factor is already at or above 0.98, so there is little left to gain"
-                    if (d["pf"] >= PF_TARGETS[0]).all() else
-                    "billed demand would not fall (it is set by the minimum billing demand)")
-        a["note"] = f"no penalty seen in the bills supplied; {why_zero}"
+        a["note"] = "no penalty seen in the bills supplied; billed demand would not fall (it is set by the minimum billing demand)"
         a["basis"], a["detail"] = "bill", ""
-        return                     # a newly made action is only added once it has a saving
+        return
     kv = res["kpi"].get("kvar")
     a.update(kind="annual", lo=lo, hi=hi, basis="bill",
-             note=(f"if the utility bills the recorded kVA demand; average power factor {float(d['pf'].mean()):.3f} today"
-                   + ("" if f_min > 0 else "; no minimum billing demand was entered, so the saving may be overstated")),
+             note=f"if the utility bills the recorded kVA demand; average power factor {float(d['pf'].mean()):.3f} today",
              why=a["why"] + (f" Lifting it to {PF_TARGETS[0]} to {PF_TARGETS[1]} lowers the kVA demand the bill charges for."),
              detail=(f"Recorded kVA demand falls in proportion to the power factor (real power stays the same). Per month "
                      f"the lower billed demand is valued at {rate:g} per kVA, over {len(d)} month(s) with demand "
                      f"and power factor, times 12.{f' About {kv:.0f} kVAr of capacitors is indicated.' if kv else ''} "
                      "There is no kVAh saving because the bill is on kWh. Check how the utility sets billing demand "
                      "before relying on this."))
-    if created:
-        res["actions"].append(a)
     res.setdefault("assumptions", []).append(
         "Power factor on a kWh-billed site: the saving is lower kVA demand charges, valued at the demand rate "
         f"({rate:g} per kVA) with a minimum billing demand of {f_min * 100:.0f}% of the contract demand.")
@@ -365,6 +350,27 @@ def _ppd(res, df, p, add):
 
 
 # --------------------------------- peak demand --------------------------------
+_MON = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
+
+
+def _ratchet(df):
+    """The floor the bill prints from past peaks (75% of the highest demand in the preceding 11 months) and the
+    month it stops applying. Returns (value, month_label, ends_period) or (None, None, None)."""
+    if "pct75_highest_md" not in df.columns:
+        return None, None, None
+    sub = df[df["pct75_highest_md"].notna()].sort_values("month")
+    if sub.empty:
+        return None, None, None
+    last = sub.iloc[-1]
+    val = float(last["pct75_highest_md"])
+    mon = str(last.get("pct75_highest_md_month") or "").upper()[:3]
+    if mon not in _MON:
+        return val, None, None
+    bill = pd.Period(last["month"])
+    year = bill.year if _MON[mon] < bill.month else bill.year - 1
+    return val, mon.title(), pd.Period(f"{year}-{_MON[mon]:02d}") + 12     # drops out 12 months after the peak
+
+
 def _peak(res, df, p, add):
     K = res["kpi"]
     rate, pct = p.get("demand_rate") or 0, p.get("min_pct") or 0
@@ -372,9 +378,13 @@ def _peak(res, df, p, add):
     if not (rate > 0 and pct > 0 and len(obs) and K.get("contract") and K.get("peak")):
         return
     f_min, cd, peak = pct / 100, K["contract"], K["peak"]
+    ratchet, rmonth, rends = _ratchet(df)
+    ratchet_known = ratchet is not None
+    if not ratchet_known:
+        ratchet = HIST_PCT * peak
     review = K["util"] < 75
     cd_ref = peak * 1.10 if review else cd
-    floor = max(f_min * cd_ref, HIST_PCT * peak)
+    floor = max(f_min * cd_ref, ratchet)       # billing demand cannot fall below this
     recs = list(obs.astype(float))
 
     def yearly(cut):
@@ -389,21 +399,44 @@ def _peak(res, df, p, add):
     if len(recent) >= 2 and recent["max_demand_kva"].iloc[-1] > 1.2 * recent["max_demand_kva"].iloc[-2]:
         jump = (f" The latest peak of {recent['max_demand_kva'].iloc[-1]:.0f} kVA in {recent['month'].iloc[-1]} was up "
                 f"from {recent['max_demand_kva'].iloc[-2]:.0f} the month before, so find the cause first.")
-    why = (f"Today the bill charges you for at least {pct:.0f}% of the {cd:.0f} kVA contract, so shaving the peak "
-           "saves nothing yet. " if review else "") + \
-          (f"Once the contract demand is lowered, the peak becomes the number you pay for, and every 10 kVA removed is "
-           f"worth {per10:,.0f} a year ({rate:g} x 12 x 10). Stagger the starts of the largest motors and furnaces, "
-           f"and set a maximum-demand alarm or controller just under the target.{jump}")
-    detail = (f"After a contract-demand review the minimum billing demand would be about {floor:.0f} kVA. Cutting each "
-              f"month's recorded demand by 10% to 20% (never below that minimum) and averaging over {len(recs)} month(s) "
-              f"gives the range. Each kVA is billed at {rate:g} a month. This comes on top of the "
-              "contract-demand saving and only after that change is made.")
+    over = (f" Demand also reached about {peak:.0f} kVA, above the {cd:.0f} kVA contract, so ask whether "
+            "excess-demand charges applied." if peak > cd else "")
+    until = f" until {rends.strftime('%b %Y')}" if rends is not None else ""
+    ratchet_txt = (f"{HIST_PCT:.0%} of the highest demand in the last 11 months ({ratchet:.0f} kVA"
+                   f"{', set in ' + rmonth if rmonth else ''})" if ratchet_known else
+                   f"{HIST_PCT:.0%} of the highest demand seen ({ratchet:.0f} kVA, estimated because the bill's own "
+                   "line could not be read)")
+    if review:
+        why = (f"Today the bill charges you for at least {pct:.0f}% of the {cd:.0f} kVA contract, so shaving the peak "
+               f"saves nothing yet. Once the contract demand is lowered, the peak becomes the number you pay for, and "
+               f"every 10 kVA removed is worth {per10:,.0f} a year ({rate:g} x 12 x 10). Stagger the starts of the "
+               f"largest motors and furnaces, and set a maximum-demand alarm or controller just under the target.{jump}")
+        note = "only after the contract demand is lowered; assumes a 10% to 20% cut in the peak"
+        detail = (f"After a contract-demand review the minimum billing demand would be about {floor:.0f} kVA. Cutting each "
+                  f"month's recorded demand by 10% to 20% (never below that minimum) and averaging over {len(recs)} "
+                  f"month(s) gives the range. Each kVA is billed at {rate:g} a month. This comes on top of the "
+                  "contract-demand saving and only after that change is made.")
+    else:
+        why = (f"The bill now charges for your recorded peak, so every 10 kVA removed is worth {per10:,.0f} a year "
+               f"({rate:g} x 12 x 10), but only down to a floor of {floor:.0f} kVA: the bill never charges for less than "
+               f"{ratchet_txt}{until}. Stagger the starts of the largest motors and furnaces, and set a maximum-demand "
+               f"alarm or controller.{over}{jump}")
+        note = (f"assumes a 10% to 20% cut; billing demand cannot fall below {floor:.0f} kVA{until}"
+                + ("" if ratchet_known else "; upper estimate, the floor from past peaks was not read"))
+        detail = (f"Billing demand is the highest of recorded demand, {pct:.0f}% of the contract ({f_min * cd:.0f} kVA) and "
+                  f"{ratchet_txt}. Cutting each month's recorded demand by 10% to 20%, never below {floor:.0f} kVA, and "
+                  f"averaging over {len(recs)} month(s) gives the range. Each kVA is billed at {rate:g} a month, so the "
+                  f"most this action can save while that floor applies is ({max(recs):.0f} - {floor:.0f}) kVA x {rate:g} x 12 = "
+                  f"{max(0.0, max(recs) - floor) * rate * 12:,.0f}. After the floor drops out the saving can grow, because "
+                  "it is then set by the new, lower peak.")
+        if not ratchet_known:
+            detail += " The bill's own 75%-of-highest-demand line was not read, so treat the range as an upper estimate."
     add("Cap the demand peak (staggered starts, demand controller)", why, "Medium", "annual", lo, hi,
-        "only after the contract demand is lowered; assumes a 10% to 20% cut in the peak", None, detail,
-        "Log the main incomer for 1 to 2 weeks to see which loads start together.")
+        note, None, detail, "Log the main incomer for 1 to 2 weeks to see which loads start together.")
     res["actions"][:] = [a for a in res["actions"] if not a["title"].startswith("Find out what causes the demand peak")]
     res.setdefault("assumptions", []).append(
-        "Peak control: assumes a 10% to 20% cut in recorded demand and that the contract demand is first reviewed.")
+        "Peak control: assumes a 10% to 20% cut in recorded demand, never below the bill's minimum billing demand"
+        + (" (after a contract-demand review)." if review else f"{until}."))
 
 
 # ---------------------------- efficiency measures (assumed shares) ---------------
@@ -413,7 +446,9 @@ def _efficiency(res, df, p, tv, unit, add_):
     if tv.empty:
         return
     u = res["usage"]
-    units_year = float(u["units"].mean()) * 12
+    units_year = float(res.get("annual_units") or float(u["units"].mean()) * 12)
+    ann_n = int(res.get("annual_months") or 12)
+    suffix = f"; yearly units scaled up from {ann_n} month(s)" if ann_n < 12 else ""
     if units_year < 100000:
         return
     v = float(tv["v_avg"].mean())
@@ -439,7 +474,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"repairs could save {lo_u:,.0f} to {hi_u:,.0f} units a year. Also lower the pressure setting if the "
             "machines allow it: each 1 bar saves about 6% of compressor power.",
             "Low", "annual", lo_u * v, hi_u * v,
-            "assumes compressors use 12% to 18% of units; confirm with sub-metering", None,
+            "assumes compressors use 12% to 18% of units; confirm with sub-metering" + suffix, None,
             f"Units a year ({units_year:,.0f}) x compressor share x {AIR['leak']:.0%} leakage x {AIR['fix'][0]:.0%} to "
             f"{AIR['fix'][1]:.0%} recoverable, each unit worth {v:.2f}.", "")
         made = True
@@ -451,7 +486,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"{LIGHT['saving'][1]:.0%}. That is {lo_u:,.0f} to {hi_u:,.0f} units a year. Start with the fittings that "
             "burn more than 10 hours a day.",
             "Low", "annual", lo_u * v, hi_u * v,
-            "assumes lighting uses 4% to 6% of units; count the fittings to firm this up", None,
+            "assumes lighting uses 4% to 6% of units; count the fittings to firm this up" + suffix, None,
             f"Units a year x lighting share x LED saving, each unit worth {v:.2f}.", "")
         made = True
     if factory and not has("vfd", "motor", "ie3", "drive"):
@@ -462,7 +497,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"{MOTOR['saving'][1]:.0%} on loads that do not run at full speed all day. That is {lo_u:,.0f} to "
             f"{hi_u:,.0f} units a year. Begin with motors above 15 kW that run throttled or on-off.",
             "Medium", "annual", lo_u * v, hi_u * v,
-            "assumes these loads use 15% to 25% of units; confirm with sub-metering", None,
+            "assumes these loads use 15% to 25% of units; confirm with sub-metering" + suffix, None,
             f"Units a year x load share x drive saving, each unit worth {v:.2f}.", "")
         made = True
     if made:
@@ -478,18 +513,20 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"Efficiency measures use typical factory load shares (compressed air {AIR['share'][0]:.0%} to {AIR['share'][1]:.0%}, "
             f"lighting {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%}, fans, pumps and blowers {MOTOR['share'][0]:.0%} to "
             f"{MOTOR['share'][1]:.0%} of units) and are not measured; each unit saved is valued at {v:.2f}, the all-in "
-            "price of an average-hour unit on the bills. Sub-metering replaces these shares with measured values.")
+            "price of an average-hour unit on the bills" + (f", less the {float(tv['rebate'].max()):.2f} consumption rebate a saved unit would lose" if "rebate" in tv.columns and tv["rebate"].max() > 0 else "")
+            + (f". Yearly units are scaled up from {ann_n} month(s)" if ann_n < 12 else "")
+            + ". Sub-metering replaces these shares with measured values.")
 
 
 # ----------------------------------- entry point -----------------------------------
 def add_recommendations(res, df, p):
     """Adds the specific recommendations to res["actions"] (and res["assumptions"], res["hints"])."""
     A, unit = res["actions"], res["unit"]
-    p = {**res["params"], **{k: v for k, v in p.items() if k not in ("energy_rate", "demand_rate", "min_pct")}}
+    p = {**res["params"], **{k: v for k, v in p.items() if k not in ("energy_rate", "demand_rate", "min_pct", "rebate_rate")}}
     res["assumptions"], res["hints"] = [], []
     tv = tariff_values(df, p, unit)
     t = res["totals"]
-    spend_year = float(t["spend"] / t["n_priced"] * 12) if t.get("n_priced") else 0.0
+    spend_year = float(res.get("annual_spend") or (t["spend"] / t["n_priced"] * 12 if t.get("n_priced") else 0.0))
 
     def add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag="CHECK", basis="bill"):
         from_app = "Confirmed from bill" if tag == "OK" else "Needs verification"
