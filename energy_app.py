@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 
 from msedcl_parser import parse_msedcl_pdf, to_app_row
+from recommendations import add_recommendations
 
 NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", "contracted_kva",
             "power_factor", "total_current_charges", "fixed_charge", "demand_charge", "wheeling_charge",
@@ -651,7 +652,8 @@ def build_xlsx(res, ctx):
         u[cols].to_excel(xw, sheet_name="Monthly data", index=False)
         pd.DataFrame(res["findings"], columns=["Status", "Finding"]).to_excel(xw, sheet_name="Findings", index=False)
         pd.DataFrame([{"Action": a["title"], "Why": a["why"], "Saving": fmt_saving(a, ctx["currency"]),
-                       "Effort": a["effort"], "Status": a["tag"], "Cost": a.get("cost")}
+                       "Effort": a["effort"], "Status": a["tag"], "Cost": a.get("cost"),
+                       "How calculated": a.get("detail")}
                       for a in res["actions"]]).to_excel(xw, sheet_name="Actions", index=False)
         if res["breakdown"] is not None:
             b = res["breakdown"].copy()
@@ -928,7 +930,7 @@ def build_pdf(res, ctx, summary, params):
             rows.append([P(i, cell), P(a["title"], cell), P(a["why"], cell), P(fmt_saving(a, cur), cell),
                          P(f"{cur} {c:,.0f}" if c > 0 else "-", cell), P(payback_text(a, c), cell),
                          P(a["effort"], cell), P("Confirmed" if a["tag"] == OK else "Verify first", cell)])
-        S += [KeepTogether([rec_head, table(rows, [0.6 * cm, 3.1 * cm, 3.3 * cm, 2.9 * cm, 1.8 * cm, 1.8 * cm, 1.6 * cm, 1.9 * cm])])]
+        S += [KeepTogether([rec_head, table(rows, [0.6 * cm, 2.5 * cm, 4.3 * cm, 2.8 * cm, 2.0 * cm, 1.9 * cm, 1.5 * cm, 1.4 * cm])])]
         S += [P("Cost is the implementation estimate entered by the preparer; '-' means not yet estimated. "
                 "Payback is shown only for savings that recur every year.", small)]
         inv = [(a, costs.get(a["title"]) or a.get("cost") or 0) for a in A]
@@ -948,6 +950,11 @@ def build_pdf(res, ctx, summary, params):
                     "both reduce kWh), so the combined figure is an upper estimate.", small)]
     else:
         S += [rec_head, P("No action stands out from the data supplied.")]
+
+    det = [a for a in A if a.get("detail")]
+    if det:
+        S += [Paragraph("How each estimate was calculated", h2)]
+        S += [Paragraph("<b>" + escape(a["title"]) + ".</b> " + escape(a["detail"]), body) for a in det]
 
     gaps = []
     if cov["n_dem_exact"] < 12:
@@ -990,12 +997,13 @@ def build_pdf(res, ctx, summary, params):
     if params.get("solar_kwp") and params.get("solar_yield"):
         notes.append("Solar scenario: the yield and cost per kWp were entered by the preparer and "
                      "should come from a vendor proposal. Export to the grid is ignored.")
-    if any(a.get("cost") for a in A):
-        notes.append("Savings for equipment measures and solar are valued at the energy charge per unit, "
-                     "so they exclude wheeling, duty and other per-unit charges.")
+    if params.get("measures") is not None and len(params["measures"]):
+        notes.append("Savings for the equipment measures entered by the preparer are valued at the energy charge "
+                     "per unit, so they exclude wheeling, duty and other per-unit charges.")
     if params.get("tod_shift_pct"):
         notes.append(f"Time-of-day scenario: {params['tod_shift_pct']:.0f}% of evening units are assumed movable "
                      "to daytime hours; check this against the plant's shifts.")
+    notes += res.get("assumptions", [])
     if ctx.get("tariff_notes"):
         notes.append("Tariff notes: " + ctx["tariff_notes"])
     S += [Paragraph("&bull; " + escape(n), body) for n in notes]
@@ -1089,10 +1097,20 @@ def show_audit(df):
                                   help="If the bill does not print it: 0 if demand is billed on actual readings only, "
                                        "or the % from your tariff, or 100 if billed on contract demand.")
         tariff_notes = st.text_area("Tariff notes (optional): paste rules or penalties from the bill")
-    with st.expander("Weather check (optional)"):
-        use_weather = st.checkbox("Compare usage with local temperature")
-        lat = st.number_input("Latitude of the site", value=28.61, format="%.2f")
-        lon = st.number_input("Longitude of the site", value=77.21, format="%.2f")
+    with st.expander("Site location and roof (needed for the solar recommendation)", expanded=True):
+        site_type = st.selectbox("Type of site", ["Factory", "Other (office, commercial, etc.)"],
+                                 help="Compressed-air and motor/VFD recommendations are made for factories only.")
+        lat = st.number_input("Latitude of the site (0 = not set)", min_value=-90.0, max_value=90.0,
+                              value=0.0, format="%.4f",
+                              help="Right-click the site on Google Maps and copy the first number.")
+        lon = st.number_input("Longitude of the site (0 = not set)", min_value=-180.0, max_value=180.0,
+                              value=0.0, format="%.4f")
+        roof_sqm = st.number_input("Shadow-free roof area in sq m (0 = unknown)", min_value=0.0, value=0.0,
+                                   help="Caps the solar size at about 10 sq m per kWp.")
+        use_weather = st.checkbox("Also compare usage with local temperature (uses the same location)")
+        if use_weather and not (lat and lon):
+            st.warning("Enter the latitude and longitude to use the temperature comparison.")
+            use_weather = False
 
     with st.expander("Advanced analysis (optional)"):
         pf_target = st.number_input("Target power factor", min_value=0.80, max_value=1.0, value=0.95, step=0.01)
@@ -1102,11 +1120,13 @@ def show_audit(df):
                                              "the plant's shifts; set 0 to skip.")
         emission = st.number_input("Grid emission factor (tCO2 per MWh, 0 to skip)", min_value=0.0, value=0.0,
                                    help="Use the latest value published by the grid authority for your region.")
-        st.markdown("**Rooftop solar scenario** (leave at 0 to skip)")
+        st.markdown("**Rooftop solar: manual override** (leave all three at 0 and the app sizes the system "
+                    "from the site location and the daytime load)")
         solar_kwp = st.number_input("System size (kWp)", min_value=0.0, value=0.0)
         solar_yield = st.number_input("Yearly yield (kWh per kWp)", min_value=0.0, value=0.0,
-                                      help="Take this from the solar vendor's proposal.")
-        solar_cost = st.number_input("Cost per kWp", min_value=0.0, value=0.0)
+                                      help="Take this from the solar vendor's proposal. 0 = use the site's solar data.")
+        solar_cost = st.number_input("Cost per kWp", min_value=0.0, value=0.0,
+                                     help="0 = planning figure of 42,000 per kWp. Replace it with a vendor quote.")
         st.markdown("**Equipment saving calculator** (LED, motors, VFDs, etc.)")
         measures = st.data_editor(pd.DataFrame({c: pd.Series(dtype="object" if c == "measure" else "float")
                                                 for c in MEASURE_COLS}),
@@ -1135,18 +1155,21 @@ def show_audit(df):
               "use_weather": use_weather, "lat": lat, "lon": lon, "pf_target": pf_target,
               "emission": emission, "solar_kwp": solar_kwp, "solar_yield": solar_yield,
               "solar_cost": solar_cost, "measures": measures, "logger": logger,
-              "tod_shift_pct": tod_shift_pct}
+              "tod_shift_pct": tod_shift_pct, "roof_sqm": roof_sqm, "site_type": site_type}
     res = analyze(df, params)
     u = res["usage"]
     if u.empty:
         st.error("No rows have usage. Add kWh or kVAh to at least one month in the first tab.")
         return
     res = extend(res, df, params)
+    res = add_recommendations(res, df, params)
     params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct")}}
     for w in res["warnings"]:
         st.warning(w)
     for a_ in res["autofill"]:
         st.caption("Filled from the bill: " + a_)
+    for h_ in res.get("hints", []):
+        st.info(h_)
 
     t, unit = res["totals"], res["unit"]
     c1, c2, c3 = st.columns(3)
