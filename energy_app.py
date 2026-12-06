@@ -1,4 +1,8 @@
+import io
 import json
+import re
+from datetime import date
+from xml.sax.saxutils import escape
 import numpy as np
 import pandas as pd
 import requests
@@ -8,6 +12,9 @@ NUM_COLS = ["kwh", "amount", "gross_amount", "max_demand_kva", "contracted_kva",
             "demand_charge", "fuel_adjustment", "duty_tax", "pf_adjustment", "subsidy_rebate"]
 ITEMS = ["fixed_charge", "energy_charge", "demand_charge",
          "fuel_adjustment", "duty_tax", "pf_adjustment"]
+LABEL = {"fixed_charge": "Fixed charge", "energy_charge": "Energy charge",
+         "demand_charge": "Demand charge", "fuel_adjustment": "Fuel adjustment",
+         "duty_tax": "Duty / tax", "pf_adjustment": "Power factor adjustment"}
 OK = "Confirmed from bill"
 CHECK = "Needs verification"
 
@@ -134,7 +141,12 @@ def fetch_temps(lat, lon, months):
 
 
 def analyze(df, p, temp_fn=None):
-    F, W = [], []
+    F, W, A, K = [], [], [], {}
+
+    def act(title, why, tag, effort, kind="none", lo=None, hi=None, note=""):
+        A.append(dict(title=title, why=why, tag=tag, effort=effort, kind=kind,
+                      lo=lo, hi=hi, note=note))
+
     df = df.copy()
     df["cost"] = df["gross_amount"].fillna(df["amount"])
     u = df[df["kwh"] > 0].copy()
@@ -171,6 +183,14 @@ def analyze(df, p, temp_fn=None):
                              f"{r['month']} ({r['prev']:.2f} to {r['rate']:.2f}), about {extra:,.0f} "
                              "more than at the previous month's rate. This may be a fuel adjustment "
                              "or tariff change, not necessarily an error. Check what changed on that bill."))
+        big = u[u["rate"] > 1.08 * u["prev"]]
+        if len(big):
+            extra_all = ((big["rate"] - big["prev"]) * big["kwh"])
+            i = extra_all.idxmax()
+            act(f"Check the {big.loc[i, 'month']} bill for the rise in cost per kWh",
+                f"Cost per kWh went from {big.loc[i, 'prev']:.2f} to {big.loc[i, 'rate']:.2f}.",
+                CHECK, "Low", kind="oneoff", lo=0, hi=float(extra_all.loc[i]),
+                note="one-off, and only if the rise proves to be a billing error")
         if len(u) >= 8:
             z = mod_z(u["rate"])
             med = u["rate"].median()
@@ -187,7 +207,7 @@ def analyze(df, p, temp_fn=None):
         breakdown = breakdown[breakdown["amount"] != 0]
         grand = tot.sum()
         if grand > 0:
-            parts = [f"{r['item'].replace('_', ' ')} {r['amount'] / grand * 100:.0f}%"
+            parts = [f"{LABEL[r['item']].lower()} {r['amount'] / grand * 100:.0f}%"
                      for _, r in breakdown.sort_values("amount", ascending=False).iterrows()
                      if abs(r["amount"]) >= 0.005 * grand]
             F.append((OK, f"Where the money goes ({len(items)} bill(s) with line items, "
@@ -197,6 +217,13 @@ def analyze(df, p, temp_fn=None):
         if pen > 0:
             F.append((OK, f"Power factor penalty charged: {pen:,.0f}. Raising the power factor "
                           "(for example with a capacitor bank) can reduce or remove it."))
+        K["pf_pen"] = float(pen)
+        if pen > 0:
+            per_year = pen / len(items) * 12
+            act("Raise the power factor (capacitor bank / APFC panel)",
+                f"A power factor penalty of {pen:,.0f} was charged on {len(items)} itemised bill(s).",
+                OK, "Medium", kind="annual", lo=per_year, hi=per_year,
+                note="if the same penalty continues")
         if inc > 0:
             F.append((OK, f"Power factor incentive earned: {inc:,.0f}. Keep the power factor where it is."))
         chk = items[items["total_current_charges"].notna() & (items[ITEMS].notna().sum(axis=1) >= 3)]
@@ -231,6 +258,8 @@ def analyze(df, p, temp_fn=None):
     if n_dem and len(contract_s):
         contract = contract_s.iloc[-1]
         util = peak / contract * 100
+        K.update(peak=float(peak), contract=float(contract), util=float(util), n_dem=n_dem)
+        d_lo = d_hi = None
         F.append((OK, f"Highest recorded demand was {peak:.1f} against a contract demand of "
                       f"{contract:.1f} ({util:.0f}% used, from {n_dem} month(s) of readings). "
                       "Confirm both use the same unit (kW or kVA)."))
@@ -249,6 +278,7 @@ def analyze(df, p, temp_fn=None):
                 s_hi = (bd(contract) - bd(lo_c)) * p["demand_rate"] * 12
                 s_lo = (bd(contract) - bd(hi_c)) * p["demand_rate"] * 12
                 s_lo, s_hi = max(s_lo, 0), max(s_hi, 0)
+                d_lo, d_hi = s_lo, s_hi
                 amt = f"{s_lo:,.0f} to {s_hi:,.0f}" if abs(s_hi - s_lo) >= 1 else f"about {s_hi:,.0f}"
                 txt += (f" Estimated saving: {amt} per year, assuming "
                         f"the demand charge applies to the higher of actual demand and {p['min_pct']:.0f}% "
@@ -257,13 +287,22 @@ def analyze(df, p, temp_fn=None):
                 txt += " Enter the demand charge rate and minimum billing percentage to estimate the saving."
             txt += " Check the utility's rules before applying for a change."
             F.append((CHECK, txt))
+            act("Review the contract demand with the utility",
+                f"Peak demand was {peak:.1f} against a contract demand of {contract:.1f} ({util:.0f}% used).",
+                CHECK, "Low", kind="annual" if d_hi else "none", lo=d_lo, hi=d_hi,
+                note="" if d_hi else "enter the demand charge rate and minimum billing % to estimate")
 
     lf = u["load_factor"].dropna()
     if len(lf):
         avg = lf.mean()
-        F.append((OK, f"Approximate load factor was {avg:.0f}% (kWh divided by peak demand times hours; "
-                      "kW and kVA treated as equal)."))
+        K["lf"] = float(avg)
+        F.append((OK, f"Approximate load factor was {avg:.0f}%, from {len(lf)} month(s) with demand "
+                      "readings (monthly kWh divided by peak demand times hours; kW and kVA "
+                      "treated as equal)."))
         if avg < 40:
+            act("Find out what causes the demand peak",
+                f"Load factor is only {avg:.0f}%, so the peak is high compared with average use.",
+                CHECK, "Low", note="needs demand readings by time of day")
             F.append((CHECK, "A load factor below 40% means the peak is high compared with average use. "
                              "Check what causes the peak, such as machines starting at the same time."))
 
@@ -302,8 +341,260 @@ def analyze(df, p, temp_fn=None):
         except Exception as e:
             W.append(f"Weather data could not be loaded: {e}")
 
+    order = {"annual": 0, "oneoff": 1, "none": 2}
+    A.sort(key=lambda a: (order[a["kind"]], -(a["hi"] or 0)))
+    cov = {"first": u["month"].iloc[0] if len(u) else "", "last": u["month"].iloc[-1] if len(u) else "",
+           "n_months": len(u), "n_items": len(items), "n_dem": n_dem}
     return {"findings": F, "warnings": W, "totals": totals, "usage": u,
-            "breakdown": breakdown, "price_ok": price_ok}
+            "breakdown": breakdown, "price_ok": price_ok,
+            "actions": A, "kpi": K, "coverage": cov}
+
+
+# ------------------------------- report ----------------------------------
+def fmt_saving(a, cur):
+    if a["kind"] == "none" or a["hi"] is None:
+        return "Not quantified yet" + (f" ({a['note']})" if a["note"] else "")
+    lo, hi = a["lo"] or 0, a["hi"]
+    note = f" ({a['note']})" if a["note"] else ""
+    if a["kind"] == "annual":
+        amt = f"{cur} {hi:,.0f}" if abs(hi - lo) < 1 else f"{cur} {lo:,.0f} to {hi:,.0f}"
+        return f"{amt} per year" + note
+    return f"Up to {cur} {hi:,.0f}" + note
+
+
+def build_summary(res, ctx):
+    t, cov, A, cur = res["totals"], res["coverage"], res["actions"], ctx["currency"]
+    s = (f"Between {cov['first']} and {cov['last']} ({cov['n_months']} month(s) of usage data), "
+         f"{ctx['client']} spent {cur} {t['spend']:,.0f} on {t['kwh']:,.0f} kWh, an average of "
+         f"{cur} {t['rate']:.2f} per kWh.")
+    bd = res["breakdown"]
+    if bd is not None and len(bd) and bd["amount"].sum() > 0:
+        top = bd.sort_values("amount", ascending=False).iloc[0]
+        s += (f" The largest cost component is {LABEL[top['item']].lower()}, "
+              f"{top['amount'] / bd['amount'].sum() * 100:.0f}% of the itemised charges "
+              f"(based on {cov['n_items']} itemised bill(s)).")
+    ann = [a for a in A if a["kind"] == "annual" and a["hi"]]
+    if ann:
+        lo, hi = sum(a["lo"] or 0 for a in ann), sum(a["hi"] for a in ann)
+        rng = f"{cur} {hi:,.0f}" if abs(hi - lo) < 1 else f"{cur} {lo:,.0f} to {hi:,.0f}"
+        s += (f" {len(A)} action(s) are recommended. The quantified ones could save roughly {rng} "
+              "per year. These are estimates and must be verified before acting.")
+    elif A:
+        s += (f" {len(A)} action(s) are recommended, but a saving could not be quantified with the "
+              "data supplied.")
+    else:
+        s += " No significant issues were found in the data supplied."
+    return s
+
+
+def numbers_in(text):
+    return {x.replace(",", "").rstrip(".") for x in re.findall(r"\d[\d,]*\.?\d*", text)}
+
+
+def polish_summary(client, base, actions_text):
+    prompt = ("Rewrite this energy audit executive summary for a business owner in 3 to 4 clear, "
+              "plain sentences. Use ONLY facts and numbers present in the text below. Do not add "
+              "new numbers, do not promise savings, keep the word 'estimates' where it appears.\n\n"
+              + base + "\n\nActions:\n" + actions_text)
+    r = client.models.generate_content(model="gemini-3.5-flash", contents=prompt)
+    out = (r.text or "").strip()
+    if out and numbers_in(out) <= numbers_in(base + " " + actions_text):
+        return out
+    return base
+
+
+def make_charts(res):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    u, imgs = res["usage"], {}
+
+    def finish(fig, ax, key, ylabel=None, rotate=True):
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        if ylabel:
+            ax.set_ylabel(ylabel, fontsize=9)
+        if rotate:
+            plt.setp(ax.get_xticklabels(), rotation=45, ha="right", fontsize=8)
+        ax.grid(axis="y", alpha=0.25)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=160, bbox_inches="tight")
+        plt.close(fig)
+        buf.seek(0)
+        imgs[key] = buf
+
+    fig, ax = plt.subplots(figsize=(7.2, 2.9))
+    ax.bar(u["month"], u["kwh"], color="#1f4e79")
+    finish(fig, ax, "usage", "kWh")
+    if res["price_ok"]:
+        fig, ax = plt.subplots(figsize=(7.2, 2.9))
+        ax.plot(u["month"], u["rate"], marker="o", color="#c0504d")
+        finish(fig, ax, "rate", "Cost per kWh")
+    bd = res["breakdown"]
+    if bd is not None and len(bd):
+        b = bd[bd["amount"] > 0].sort_values("amount")
+        fig, ax = plt.subplots(figsize=(7.2, 2.4))
+        ax.barh([LABEL[i] for i in b["item"]], b["amount"], color="#1f4e79")
+        finish(fig, ax, "breakdown", None, rotate=False)
+    if u["load_factor"].notna().sum() >= 3:
+        fig, ax = plt.subplots(figsize=(7.2, 2.6))
+        ax.plot(u["month"], u["load_factor"], marker="o", color="#4f8f3f")
+        finish(fig, ax, "lf", "Load factor (%)")
+    return imgs
+
+
+def build_pdf(res, ctx, summary, params):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.lib.utils import ImageReader
+    from reportlab.platypus import (Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer,
+                                    Table, TableStyle)
+
+    cur, t, cov, K, A = ctx["currency"], res["totals"], res["coverage"], res["kpi"], res["actions"]
+    NAVY = colors.HexColor("#1f4e79")
+    ss = getSampleStyleSheet()
+    body = ParagraphStyle("b", parent=ss["BodyText"], fontSize=9.5, leading=13.5)
+    small = ParagraphStyle("s", parent=body, fontSize=8, leading=10.5, textColor=colors.HexColor("#555555"))
+    cell = ParagraphStyle("c", parent=body, fontSize=8.5, leading=11)
+    cellb = ParagraphStyle("cb", parent=cell, fontName="Helvetica-Bold", textColor=colors.white)
+    h1 = ParagraphStyle("h1", parent=ss["Title"], fontSize=22, leading=26, textColor=NAVY, alignment=0)
+    h2 = ParagraphStyle("h2", parent=ss["Heading2"], fontSize=13, textColor=NAVY, spaceBefore=12, spaceAfter=5)
+    P = lambda x, st=body: Paragraph(escape(str(x)), st)
+
+    def footer(c, d):
+        c.saveState()
+        c.setFont("Helvetica", 8)
+        c.setFillColor(colors.HexColor("#777777"))
+        c.drawString(2 * cm, 1.2 * cm, f"Electricity Bill Audit | {ctx['client']}")
+        c.drawRightString(A4[0] - 2 * cm, 1.2 * cm, f"Page {d.page}")
+        c.restoreState()
+
+    def table(rows, widths, header=True):
+        tb = Table(rows, colWidths=widths, repeatRows=1 if header else 0)
+        st = [("VALIGN", (0, 0), (-1, -1), "TOP"),
+              ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cccccc")),
+              ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]
+        if header:
+            st += [("BACKGROUND", (0, 0), (-1, 0), NAVY)]
+        tb.setStyle(TableStyle(st))
+        return tb
+
+    def pic(buf, width=16.5 * cm):
+        iw, ih = ImageReader(buf).getSize()
+        buf.seek(0)
+        return Image(buf, width=width, height=width * ih / iw)
+
+    S = []
+    # cover block
+    S += [Paragraph("Electricity Bill Audit Report", h1), Spacer(1, 4)]
+    meta = [["Client", ctx["client"]], ["Site", ctx["site"] or "-"],
+            ["Period", f"{cov['first']} to {cov['last']} ({cov['n_months']} month(s) of usage data)"],
+            ["Prepared by", ctx["prepared_by"]], ["Date", date.today().strftime("%d %b %Y")]]
+    mt = Table([[P(a, cell), P(b, cell)] for a, b in meta], colWidths=[3 * cm, 14 * cm])
+    mt.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#dddddd")),
+                            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#eef3f8"))]))
+    S += [mt]
+
+    # executive summary
+    S += [Paragraph("Executive summary", h2), P(summary)]
+
+    # key numbers
+    kp = [("Total spend", f"{cur} {t['spend']:,.0f}"), ("Total energy", f"{t['kwh']:,.0f} kWh"),
+          ("Average cost per kWh", f"{cur} {t['rate']:.2f}"),
+          ("Power factor penalty", f"{cur} {K['pf_pen']:,.0f}" if "pf_pen" in K else "No line-item data"),
+          ("Demand used vs contract", f"{K['util']:.0f}% ({K['peak']:.1f} of {K['contract']:.1f})" if "util" in K else "No demand data"),
+          ("Load factor", f"{K['lf']:.0f}%" if "lf" in K else "No demand data")]
+    big = ParagraphStyle("big", parent=body, fontSize=13, leading=16, fontName="Helvetica-Bold", textColor=NAVY)
+    grid = [[[Paragraph(escape(kp[i + j][1]), big), Paragraph(escape(kp[i + j][0]), small)] for j in range(3)]
+            for i in (0, 3)]
+    g = Table(grid, colWidths=[5.67 * cm] * 3)
+    g.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor("#cccccc")),
+                           ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cccccc")),
+                           ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f6f9fc")),
+                           ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+    S += [Paragraph("Key numbers", h2), g]
+
+    # top actions
+    S += [Paragraph("Top recommended actions", h2)]
+    if A:
+        rows = [[Paragraph(h, cellb) for h in ("#", "Action", "Why", "Estimated saving", "Effort", "Status")]]
+        for i, a in enumerate(A[:3], 1):
+            rows.append([P(i, cell), P(a["title"], cell), P(a["why"], cell),
+                         P(fmt_saving(a, cur), cell), P(a["effort"], cell),
+                         P("Confirmed" if a["tag"] == OK else "Verify first", cell)])
+        S += [table(rows, [0.7 * cm, 4.2 * cm, 4.6 * cm, 3.7 * cm, 1.6 * cm, 2.2 * cm])]
+    else:
+        S += [P("No action stands out from the data supplied.")]
+
+    # charts
+    imgs = make_charts(res)
+    S += [KeepTogether([Paragraph("Usage and cost trends", h2), P("Monthly usage (kWh)", small),
+                        pic(imgs["usage"])])]
+    if "rate" in imgs:
+        S += [KeepTogether([Spacer(1, 6), P("Cost per kWh", small), pic(imgs["rate"])])]
+    if "lf" in imgs:
+        S += [KeepTogether([Spacer(1, 6), P("Load factor (%)", small), pic(imgs["lf"])])]
+
+    # money breakdown
+    bd = res["breakdown"]
+    if bd is not None and len(bd) and bd["amount"].sum() > 0:
+        grand = bd["amount"].sum()
+        rows = [[Paragraph(h, cellb) for h in ("Charge", "Amount", "Share")]]
+        for _, r in bd.sort_values("amount", ascending=False).iterrows():
+            rows.append([P(LABEL[r["item"]], cell), P(f"{cur} {r['amount']:,.0f}", cell),
+                         P(f"{r['amount'] / grand * 100:.0f}%", cell)])
+        S += [KeepTogether([Paragraph("Where the money goes", h2),
+                            P(f"Based on {cov['n_items']} bill(s) with line items "
+                              f"({cur} {grand:,.0f} in total), out of {cov['n_months']} month(s) "
+                              f"of usage data ({cur} {t['spend']:,.0f}). Shares may differ in "
+                              "other months.", small), Spacer(1, 4),
+                            table(rows, [8 * cm, 4.5 * cm, 3 * cm]), Spacer(1, 6),
+                            pic(imgs["breakdown"], 13 * cm)])]
+
+    # findings
+    S += [Paragraph("Detailed findings", h2)]
+    for tag, title in ((OK, "Confirmed from the bills"), (CHECK, "Needs verification before acting")):
+        items = [x for tg, x in res["findings"] if tg == tag]
+        if items:
+            S += [Paragraph(title, ParagraphStyle("h3", parent=body, fontName="Helvetica-Bold", spaceBefore=4))]
+            S += [Paragraph("&bull; " + escape(x), body) for x in items]
+
+    # data & assumptions
+    S += [Paragraph("Data used and assumptions", h2)]
+    notes = [f"Amounts are in {cur}, as printed on the bills.",
+             f"Usage months analysed: {cov['n_months']}. Months with demand readings: {cov['n_dem']}. "
+             f"Bills with line items: {cov['n_items']}.",
+             "Cost per kWh = total bill amount divided by kWh. Load factor = monthly kWh divided by "
+             "(peak demand x hours in the month), with kW and kVA treated as equal.",
+             "Savings are indicative estimates based only on the bills supplied, not guarantees."]
+    for k, lab in (("energy_rate", "Energy charge per kWh"), ("demand_rate", "Demand charge per kVA per month"),
+                   ("min_pct", "Minimum billing demand (% of contract)")):
+        if params.get(k):
+            notes.append(f"Tariff input used: {lab} = {params[k]}.")
+    if ctx.get("tariff_notes"):
+        notes.append("Tariff notes: " + ctx["tariff_notes"])
+    gaps = []
+    if cov["n_dem"] < 6:
+        gaps.append("12 months of maximum-demand readings")
+    if cov["n_items"] < cov["n_months"]:
+        gaps.append("line-item charges for every bill")
+    if gaps:
+        notes.append("Data that would sharpen this audit: " + "; ".join(gaps) + ".")
+    S += [Paragraph("&bull; " + escape(n), body) for n in notes]
+
+    S += [Spacer(1, 10), P("Disclaimer: This report is based on the bills supplied. Items marked "
+                           "'Needs verification' are indicators, not conclusions, and must be checked "
+                           "against the original bills and the current tariff order before any action "
+                           "is taken. Where bill photos or PDFs were supplied, values were read with AI "
+                           "and may contain errors.", small)]
+
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm, topMargin=1.8 * cm,
+                      bottomMargin=1.8 * cm, title="Electricity Bill Audit Report",
+                      author=ctx["prepared_by"]).build(S, onFirstPage=footer, onLaterPages=footer)
+    return buf.getvalue()
 
 
 # ------------------------------- the app ---------------------------------
@@ -369,6 +660,13 @@ def show_audit(df):
         lat = st.number_input("Latitude of the site", value=28.61, format="%.2f")
         lon = st.number_input("Longitude of the site", value=77.21, format="%.2f")
 
+    with st.expander("Final report details", expanded=True):
+        client_name = st.text_input("Client name")
+        site = st.text_input("Site / location")
+        prepared_by = st.text_input("Prepared by (your name or company)")
+        currency = st.text_input("Currency label", value="Rs")
+        polish = st.checkbox("Polish the executive summary with AI (numbers are checked)", value=False)
+
     res = analyze(df, {"energy_rate": energy_rate, "demand_rate": demand_rate, "min_pct": min_pct,
                        "use_weather": use_weather, "lat": lat, "lon": lon})
     u = res["usage"]
@@ -404,7 +702,41 @@ def show_audit(df):
         mark = "✅ Confirmed" if tag == OK else "⚠️ Verify"
         st.write(f"**{mark}:** {text}")
 
-    if st.button("Write audit report"):
+    st.divider()
+    st.subheader("Final report")
+    if st.button("Generate final report (PDF)", type="primary"):
+        if not client_name.strip() or not prepared_by.strip():
+            st.error("Fill in Client name and Prepared by under 'Final report details'.")
+        else:
+            ctx = {"client": client_name.strip(), "site": site.strip(),
+                   "prepared_by": prepared_by.strip(), "currency": currency.strip() or "Rs",
+                   "tariff_notes": tariff_notes.strip()}
+            summary = build_summary(res, ctx)
+            if polish:
+                client = gemini_client()
+                if client:
+                    try:
+                        acts = "\n".join(f"- {a['title']}: {a['why']} Saving: {fmt_saving(a, ctx['currency'])}"
+                                         for a in res["actions"][:3])
+                        summary = polish_summary(client, summary, acts)
+                    except Exception as e:
+                        st.warning(f"AI polish failed, using the standard summary: {e}")
+            try:
+                with st.spinner("Building report..."):
+                    st.session_state["report_pdf"] = build_pdf(
+                        res, ctx, summary, {"energy_rate": energy_rate, "demand_rate": demand_rate,
+                                            "min_pct": min_pct})
+                    st.session_state["report_name"] = (
+                        "Electricity_Audit_" + re.sub(r"[^A-Za-z0-9]+", "_", ctx["client"]).strip("_")
+                        + "_" + date.today().strftime("%Y%m%d") + ".pdf")
+            except Exception as e:
+                st.error(f"Could not build the report: {e}")
+    if st.session_state.get("report_pdf"):
+        st.download_button("Download report (PDF)", st.session_state["report_pdf"],
+                           st.session_state["report_name"], "application/pdf")
+        st.caption("Regenerate after changing any numbers or settings above.")
+
+    if st.button("Quick AI notes (on screen only)"):
         client = gemini_client()
         if client:
             lines = [f"[{tag}] {text}" for tag, text in res["findings"]]
@@ -481,3 +813,4 @@ with tab2:
         st.info("Read some bills or upload a CSV in the first tab to start.")
     else:
         show_audit(audit_df)
+
