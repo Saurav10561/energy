@@ -1,5 +1,6 @@
 """
-msme_suite.py - the rest of the Schneider-style software features, sized for Indian MSMEs.
+msme_suite.py - the rest of the Schneider-style software features, sized for small and mid-sized businesses
+in any market.
 Pure functions (no AI, no network) plus render_suite(res) for the Streamlit app.
 
 Covers: alarms + WhatsApp alert, budget vs actual + year-on-year, targets, multi-site portfolio and
@@ -262,9 +263,13 @@ def tariff_sensitivity(annual_units, deltas=(-1.0, -0.5, 0.5, 1.0, 2.0)):
 
 # ------------------------------------------------------------------ 7. carbon library and resources
 FUEL_LIB = {"Diesel (litre)": 2.68, "Petrol (litre)": 2.31, "LPG (kg)": 2.98, "Furnace oil (kg)": 3.13,
-            "Natural gas (scm)": 2.0, "Coal (enter your own)": 0.0, "Biomass (enter your own)": 0.0}
+            "Natural gas (scm)": 2.0, "Natural gas (therm)": 5.31, "Gasoline (US gallon)": 8.78,
+            "Diesel (US gallon)": 10.21, "Propane (US gallon)": 5.72,
+            "Coal (enter your own)": 0.0, "Biomass (enter your own)": 0.0}
 FUEL_NOTE = ("Defaults are CO2-only, indicative values based on common IPCC-style factors. Replace them with "
-             "your supplier or lab values, especially for coal, biomass and gas.")
+             "your supplier or lab values, especially for coal, biomass and gas. US-unit rows (therm, gallon) follow common "
+             "the EPA GHG Emission Factors Hub 2025 edition (natural gas 53.06 kg CO2 per mmBtu, i.e. 5.31 per therm; "
+             "gasoline 8.78, diesel 10.21, propane 5.72 kg CO2 per gallon). Check for a newer edition each year.")
 
 
 def scope1_table(df):
@@ -555,7 +560,7 @@ def collect_summary(res, state):
 # ------------------------------------------------------------------ Streamlit screen
 SECTIONS = ["Alerts and WhatsApp", "Budget and year-on-year", "Targets", "Portfolio and peer benchmark",
             "Meter data (interval) analysis", "Energy procurement and contracts", "Carbon library and resources",
-            "Power quality", "Maintenance planner", "Solar and battery", "Buyer data pack (BRSR / CBAM)",
+            "Power quality", "Maintenance planner", "Solar and battery", "Buyer data pack (supplier ESG / CBAM)",
             "Operator checklists", "Energy per unit of product", "Projects tracker"]
 
 
@@ -563,6 +568,8 @@ def render_suite(res):
     import streamlit as st
     u, params = res["usage"].sort_values("month").reset_index(drop=True), res["params"]
     ss = st.session_state
+    import markets as MK
+    mk = MK.get_market(ss.get("market_name"))
     tables = ss.setdefault("suite_tables", {})
     sec = st.selectbox("Open a tool", SECTIONS, key="suite_section")
 
@@ -633,7 +640,7 @@ def render_suite(res):
         st.markdown("**Against an outside reference**")
         c1, c2, c3 = st.columns(3)
         own = c1.number_input("Your energy per unit of product", min_value=0.0, value=0.0)
-        ref = c2.number_input("Reference value (sector study, BEE, peer)", min_value=0.0, value=0.0)
+        ref = c2.number_input(f"Reference value ({mk['benchmark_body']})", min_value=0.0, value=0.0)
         ap = c3.number_input("Annual production", min_value=0.0, value=0.0)
         g = peer_gap(own, ref, ap, float(u["rate"].dropna().iloc[-1]) if u["rate"].notna().any() else 0.0)
         if g["ok"]:
@@ -671,10 +678,13 @@ def render_suite(res):
         yr_note = f" (scaled up from {res.get('annual_months')} month(s))" if res.get("annual_months", 12) < 12 else ""
         st.write(f"Your variable rate today: **{vr:.2f} per unit** (bill minus demand and fixed charges). "
                  f"Annual units: {units_year:,.0f}{yr_note}.")
-        duty = st.number_input("Electricity duty (%)", min_value=0.0, value=float(u["ed_pct"].dropna().iloc[-1])
+        duty = st.number_input("Electricity duty and taxes on the supply price (%)", min_value=0.0, value=float(u["ed_pct"].dropna().iloc[-1])
                                if "ed_pct" in u.columns and u["ed_pct"].notna().any() else 0.0)
-        st.caption("Enter each supply offer (open access, group captive, solar PPA, green tariff). Add every per-unit "
-                   "charge the offer carries; the demand charge is assumed unchanged.")
+        st.caption(("Enter each supply offer (open access, group captive, solar PPA, green tariff). "
+                    if mk["india_features"] else
+                    "Enter each supply offer (competitive retail supplier, power purchase agreement, green tariff). "
+                    "Use 'other' for delivery or adder charges and leave the India-only columns empty. ")
+                   + "Add every per-unit charge the offer carries; the demand charge is assumed unchanged.")
         seed = ss.get("offer_df", pd.DataFrame({"offer": [""], "energy_rate": [np.nan], "wheeling": [np.nan],
                                                 "cross_subsidy": [np.nan], "additional_surcharge": [np.nan],
                                                 "other": [np.nan], "share_pct": [100.0]}))
@@ -775,7 +785,7 @@ def render_suite(res):
         st.caption("A table you can send to a customer that asks for energy and emissions data. Only entered "
                    "values are filled; the rest say Not provided.")
         c1, c2, c3 = st.columns(3)
-        ef = c1.number_input("Grid factor (tCO2 per MWh, latest CEA)", min_value=0.0, value=0.0, key="bp_ef")
+        ef = c1.number_input("Grid factor (tCO2 per MWh)", min_value=0.0, value=0.0, key="bp_ef", help=mk["emission_hint"])
         prod = c2.number_input("Production in the bill months", min_value=0.0, value=0.0, key="bp_prod")
         ren = c3.number_input("Renewable share of electricity (%)", min_value=0.0, max_value=100.0, value=0.0)
         c4, c5 = st.columns(2)
@@ -838,5 +848,5 @@ def render_suite(res):
         with pd.ExcelWriter(buf, engine="openpyxl") as xw:
             for name, t in tables.items():
                 t.to_excel(xw, sheet_name=name[:31], index=False)
-        st.download_button("Download all MSME tool tables (Excel)", buf.getvalue(), "msme_tools.xlsx",
+        st.download_button("Download all tool tables (Excel)", buf.getvalue(), "energy_tools.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
