@@ -1,5 +1,5 @@
 """
-chat_assistant.py - the chat layer for the MSME Energy Audit app (India).
+chat_assistant.py - the chat layer for the Energy Audit app (India, United States and other markets).
 
 Design rule (kept from the original app): CODE does every calculation and holds every regulatory
 fact; the AI model only decides which tool to call and explains the result in plain language.
@@ -10,6 +10,8 @@ function declarations and runs the call loop automatically.
 import math
 import numpy as np
 import pandas as pd
+
+from markets import get_market, INDIA, US, OTHER
 
 try:
     from projection import project_one, project_series, backtest, _tables, METHOD_LABEL
@@ -27,14 +29,14 @@ KB_AS_OF = "December 2026"
 KB = [
     dict(topic="cbam", keys=("cbam", "carbon border", "eu export", "export", "europe", "certificate"),
          text=("EU CBAM entered its definitive period on 1 Jan 2026. The liability sits with the EU IMPORTER, "
-               "not the Indian exporter, so MSME suppliers feel it as data requests and price pressure. "
+               "not the exporter outside the EU, so suppliers feel it as data requests and price pressure. "
                "Covered goods: iron and steel, aluminium, cement, fertilisers, electricity, hydrogen. "
                "Importers bringing in 50 tonnes or less a year of steel, aluminium, cement and fertilisers "
                "combined are exempt. Certificates for 2026 imports go on sale from 1 Feb 2027; the first annual "
                "declaration is due 30 Sep 2027. Published quarterly certificate prices: 75.36 EUR/tCO2 (Q1 2026), "
                "75.28 EUR/tCO2 (Q2 2026). Default values were corrected by an EU implementing regulation "
                "(31 Jul 2026)."),
-         verify="European Commission CBAM pages; EEPC India CBAM dashboard"),
+         verify="European Commission CBAM pages (India: also the EEPC India CBAM dashboard)", markets=("all",)),
     dict(topic="ccts", keys=("ccts", "carbon credit", "carbon market", "pat", "gei", "emission intensity",
                              "obligated", "trading", "offset"),
          text=("India's Carbon Credit Trading Scheme (notified June 2023 under the Energy Conservation "
@@ -45,18 +47,18 @@ KB = [
                "removing refining and textiles for FY2025-26 and trading slipping to about end-2027. Most MSMEs are "
                "NOT directly obligated; they can join the offset mechanism voluntarily (for example rooftop solar or "
                "efficiency projects) and are pulled in through customer and export requirements."),
-         verify="Bureau of Energy Efficiency (BEE), Ministry of Power, ICM registry"),
+         verify="Bureau of Energy Efficiency (BEE), Ministry of Power, ICM registry", markets=("India",)),
     dict(topic="brsr", keys=("brsr", "sebi", "esg", "value chain", "supplier", "questionnaire", "listed"),
          text=("SEBI's BRSR applies to the top 1,000 listed companies. Value-chain disclosure covering partners "
                "that account for 2% or more of purchases or sales is voluntary from FY2025-26. An MSME is not "
                "directly bound, but listed customers may ask for energy and emissions data."),
-         verify="SEBI circulars on BRSR and BRSR Core"),
+         verify="SEBI circulars on BRSR and BRSR Core", markets=("India",)),
     dict(topic="zed", keys=("zed", "msme sustainable", "certification", "udyam", "subsidy", "scheme"),
          text=("MSME Sustainable (ZED) Certification: for manufacturing MSMEs registered on Udyam, run through the "
                "Quality Council of India, with Bronze, Silver and Gold levels covering quality, safety, "
                "productivity, energy and environment. The Ministry says certified units can get concessions from "
                "participating financial institutions and state incentives."),
-         verify="Ministry of MSME / QCI ZED portal"),
+         verify="Ministry of MSME / QCI ZED portal", markets=("India",)),
     dict(topic="ec_act", keys=("energy conservation", "designated consumer", "rco", "renewable consumption",
                                "non-fossil", "building code", "ecbc", "bee"),
          text=("The Energy Conservation (Amendment) Act 2022 lets the Centre set a minimum non-fossil share for "
@@ -64,7 +66,56 @@ KB = [
                "scheme. It also extends the building code to buildings with a connected load of 100 kW or above. "
                "Designated Consumers are industries above energy-consumption thresholds set by BEE, so check "
                "whether the plant's sector and annual consumption fall under a notification."),
-         verify="BEE notifications under Section 14(e) of the Energy Conservation Act"),
+         verify="BEE notifications under Section 14(e) of the Energy Conservation Act", markets=("India",)),
+
+    dict(topic="us_rates", markets=("United States",), keys=("rate", "tariff", "demand charge", "ratchet", "power factor",
+                                                             "time of use", "tou", "rider", "schedule", "utility"),
+         text=("US commercial and industrial rate schedules are set utility by utility and approved by the state "
+               "public utility commission. Demand charges, ratchets (a minimum billing demand set from a past peak), "
+               "time-of-use periods, power-factor clauses, riders and minimum bills all differ, so a figure from one "
+               "utility must not be applied to another. Ask the utility for the current rate schedule and any "
+               "riders, and read the billing-determinant rules before relying on a saving."),
+         verify="the utility's rate schedule and the state public utility commission"),
+    dict(topic="us_benchmarking", markets=("United States",), keys=("benchmark", "portfolio manager", "energy star", "eui",
+                                                                    "score", "ordinance", "performance standard"),
+         text=("ENERGY STAR Portfolio Manager is EPA's free online tool for tracking a building's energy use and "
+               "emissions; eligible building types can receive a 1 to 100 score. Some cities and states require "
+               "building energy benchmarking or set building performance standards, with thresholds and deadlines that "
+               "differ by jurisdiction and change. Check whether the site's jurisdiction has such a rule."),
+         verify="EPA ENERGY STAR Portfolio Manager; the local government's benchmarking programme"),
+    dict(topic="us_audit_levels", markets=("United States",), keys=("ashrae", "audit level", "level 1", "level 2", "level 3",
+                                                                    "standard 211", "walk-through", "pe", "engineer"),
+         text=("ASHRAE describes commercial energy audits in levels. Level 1 is a walk-through with a utility-bill "
+               "analysis; Level 2 adds an energy survey and engineering analysis of each measure; Level 3 is a "
+               "detailed analysis of capital-intensive measures. ASHRAE Standard 211 sets the requirements for "
+               "commercial building energy audits. This app's report is a bill-based desk review, which is not one of "
+               "these levels."),
+         verify="ASHRAE Standard 211 and the ASHRAE procedures for commercial building energy audits"),
+    dict(topic="us_incentives", markets=("United States",), keys=("incentive", "rebate", "tax", "179d", "itc", "48e", "dsire",
+                                                                  "pace", "financing", "iac", "assessment", "doe", "solar credit"),
+         text=("Money for efficiency projects can come from utility rebate programmes (often with pre-approval before "
+               "purchase), state and local programmes listed in the DSIRE database, on-bill financing, PACE financing "
+               "where offered, and federal tax provisions. As of December 2026, under the One Big Beautiful Bill Act "
+               "(P.L. 119-21): the Section 179D energy-efficient commercial buildings deduction does not apply to property "
+               "whose construction begins after 30 June 2026 (projects that began on or before that date may still "
+               "qualify); the Section 48E clean electricity investment credit is not available for solar or wind "
+               "facilities placed in service after 31 December 2027, unless construction began by early July 2026; for "
+               "other technologies the credit phases down for facilities beginning construction after 2033. Guidance and "
+               "eligibility conditions keep changing, so a tax adviser must confirm what applies to a given project. "
+               "The US DOE Industrial Assessment Centers offer no-cost energy assessments to eligible small and "
+               "mid-sized manufacturers."),
+         verify="the utility, DSIRE (dsireusa.org), the IRS and US DOE guidance, the US DOE Industrial Assessment Centers, and a tax adviser"),
+    dict(topic="us_emissions", markets=("United States",), keys=("egrid", "scope 2", "ghg protocol", "emission factor",
+                                                                 "location-based", "market-based", "carbon"),
+         text=("For Scope 2 electricity emissions the GHG Protocol allows a location-based method (the regional grid "
+               "average, for example an EPA eGRID subregion factor) and a market-based method (the supplier's or "
+               "contract's factor). Report which one you use. The app needs the factor from the user; it does not guess it."),
+         verify="EPA eGRID; the GHG Protocol Scope 2 Guidance; the utility's published factor"),
+    dict(topic="iso50001", markets=("all",), keys=("iso 50001", "iso50001", "energy management system", "enms", "iso 50002"),
+         text=("ISO 50001 is the international standard for energy management systems: it gives an organisation a "
+               "structure to set a baseline, targets and a review cycle so that savings are kept once found. ISO 50002 "
+               "sets requirements for energy audits."),
+         verify="ISO 50001 and ISO 50002 documents; a certification body if certification is wanted"),
 ]
 
 
@@ -94,7 +145,7 @@ NO_BILLS = {"error": "No bills are loaded yet. Ask the user to upload bills in t
                      "(or a CSV) and open the 'Audit' tab once, then ask again."}
 
 
-def make_tools(get_res):
+def make_tools(get_res, market="India"):
     """get_res() -> the latest audit result dict (or None)."""
 
     def get_audit_overview() -> dict:
@@ -147,7 +198,7 @@ def make_tools(get_res):
                          production_tonnes: float = 0.0) -> dict:
         """Scope 2 (electricity) plus Scope 1 (fuels) emissions in tCO2e, and intensity per tonne of
         product if production_tonnes is given. If electricity_kwh is 0 the kWh from the loaded bills is
-        used. grid_factor_tco2_per_mwh MUST come from the user (latest CEA published value) - never guess it.
+        used. grid_factor_tco2_per_mwh MUST come from the user (latest value published for the user's grid, for example CEA in India or EPA eGRID in the US) - never guess it.
         Diesel uses 2.68 kgCO2 per litre. Any other fuel needs its own kgCO2 per unit from the user."""
         r = get_res()
         out, notes = {}, []
@@ -161,7 +212,7 @@ def make_tools(get_res):
         s2 = None
         if kwh > 0:
             if grid_factor_tco2_per_mwh <= 0:
-                notes.append("Scope 2 not calculated: ask the user for the latest CEA grid emission factor "
+                notes.append("Scope 2 not calculated: ask the user for the latest grid emission factor for their region "
                              "(tCO2 per MWh). Do not assume one.")
             else:
                 s2 = kwh / 1000 * grid_factor_tco2_per_mwh
@@ -268,16 +319,19 @@ def make_tools(get_res):
                        "detail": d[["month", "predicted_units", "actual_units", "units_error_pct"]].to_dict("records")})
 
     def regulatory_lookup(topic: str) -> dict:
-        """Look up India/EU rules relevant to an MSME: CBAM, CCTS (carbon credit trading scheme), BRSR and
-        value-chain reporting, ZED certification, Energy Conservation Act / designated consumers / RCO.
+        """Look up the rules and programmes that apply in the user's market: rate-schedule rules, benchmarking,
+        audit levels, incentives, emission-factor methods, ISO 50001, EU CBAM; for India also CCTS, BRSR, ZED and
+        the Energy Conservation Act.
         Returns dated text and who to confirm it with. This is the ONLY source for rule statements."""
         q = topic.lower()
-        hits = [e for e in KB if e["topic"] in q or any(k in q for k in e["keys"])]
+        mname = get_market(market)["name"]
+        pool = [e for e in KB if ("all" in e.get("markets", ("all",))) or mname in e.get("markets", ())]
+        hits = [e for e in pool if e["topic"] in q or any(k in q for k in e["keys"])]
         if not hits:
             return {"found": False, "as_of": KB_AS_OF,
-                    "message": "Nothing in the rule base matches. Say so and point the user to BEE, SEBI, the "
-                               "state electricity regulatory commission or their DISCOM; do not answer from memory.",
-                    "available_topics": [e["topic"] for e in KB]}
+                    "message": "Nothing in the rule base matches. Say so and point the user to " + _BODIES[mname] +
+                               "; do not answer from memory.",
+                    "available_topics": [e["topic"] for e in pool]}
         return {"found": True, "as_of": KB_AS_OF,
                 "entries": [{"topic": e["topic"], "text": e["text"], "confirm_with": e["verify"]} for e in hits],
                 "reminder": "Rules change. Tell the user the as-of date and who to confirm with."}
@@ -308,18 +362,26 @@ def make_tools(get_res):
     return tools
 
 
-SYSTEM_PROMPT = f"""You are an energy and carbon-compliance assistant for Indian MSMEs (factories and small
+_BODIES = {INDIA: "BEE, SEBI, the state electricity regulatory commission or the DISCOM",
+           US: "the utility, the state public utility commission, EPA ENERGY STAR or the US DOE",
+           OTHER: "the national energy regulator or energy agency and the electricity utility"}
+_LANGS = {INDIA: "English, Hindi, Marathi, Gujarati, Tamil and so on", US: "English, Spanish and so on",
+          OTHER: "English and so on"}
+
+
+def get_system_prompt(market="India"):
+    m = get_market(market)
+    p = f"""You are an energy and carbon-compliance assistant for {m['chat_scope']} (factories and
 commercial sites). You work inside an app that has read the user's electricity bills.
 
 HARD RULES
 - Every number comes from a tool result. Never calculate, estimate or recall figures yourself.
 - Every statement about a law, scheme, deadline, threshold or price comes from regulatory_lookup. If it is
-  not there, say you cannot confirm it and name who to ask (BEE, SEBI, state electricity regulatory commission,
-  the DISCOM). Always mention the as-of date ({KB_AS_OF}) and the 'confirm with' body for rules.
+  not there, say you cannot confirm it and name who to ask ({_BODIES[m['name']]}). Always mention the as-of date ({KB_AS_OF}) and the 'confirm with' body for rules.
 - Keep the status label on findings: 'Confirmed from bill' or 'Needs verification'. Savings are ranges, never
   guarantees. If an action rests on assumed load shares, say sub-metering is needed.
-- India only. You are not a certified energy auditor or a lawyer; for statutory audits or legal advice, point to
-  a BEE-accredited energy auditor or a qualified advisor.
+- Market: {m['name']}. You are not a certified energy auditor or a lawyer; for statutory audits or legal advice, point to
+  {m['auditor']} or a qualified advisor. Do not apply another market's rules or tariff conventions.
 - If a tool says an input is missing (grid emission factor, EU default value, exchange rate), ask the user for
   it. Ask one question at a time.
 - For any 'projected / expected / next month(s) / forecast' question, call project_next_months (several
@@ -333,13 +395,16 @@ HARD RULES
 
 STYLE
 - Read on a phone. Lead with the answer in 1 to 3 sentences, then at most 3 short bullets. No headings.
-- Reply in the user's language (English, Hindi, Marathi, Gujarati, Tamil and so on); keep tool names and
+- Reply in the user's language ({_LANGS[m['name']]}); keep tool names and
   figures exact.
 - Prefer concrete next steps (what to measure, whom to call, what to upload) over general advice.
 """
-
-if not HAVE_PROJECTION:
-    SYSTEM_PROMPT += """
+    if not HAVE_PROJECTION:
+        p += """
 NOTE: the projection tools are not installed in this copy of the app. If asked for a forecast or projection,
 say it is not available here; do not estimate one yourself.
 """
+    return p
+
+
+SYSTEM_PROMPT = get_system_prompt("India")   # kept for older imports
