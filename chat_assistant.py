@@ -11,7 +11,12 @@ import math
 import numpy as np
 import pandas as pd
 
-from projection import project_one, project_series, backtest, _tables, METHOD_LABEL
+try:
+    from projection import project_one, project_series, backtest, _tables, METHOD_LABEL
+    HAVE_PROJECTION = True
+except ImportError:          # projection.py not installed: the projection tools are left out, the rest still works
+    HAVE_PROJECTION = False
+from msme_suite import build_alarms
 
 KB_AS_OF = "December 2026"
 
@@ -277,8 +282,30 @@ def make_tools(get_res):
                 "entries": [{"topic": e["topic"], "text": e["text"], "confirm_with": e["verify"]} for e in hits],
                 "reminder": "Rules change. Tell the user the as-of date and who to confirm with."}
 
-    return [get_audit_overview, get_findings, get_recommendations, carbon_footprint, cbam_exposure,
-            project_next_months, project_month, check_forecast_reliability, regulatory_lookup]
+    def get_alarms() -> dict:
+        """Current alerts from the bills: low power factor, demand near or above contract, cost-per-unit
+        jump, usage spike, paying for unused demand. Use for 'any problems' or 'what should I worry about'."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        return _clean({"alarms": build_alarms(r)})
+
+    def get_msme_tool_indicators() -> dict:
+        """Indicators from the MSME tools the user filled in: energy per unit of product, budget variance,
+        projects tracked, Scope 1 emissions. Empty if the user has not entered anything there yet."""
+        r = get_res()
+        if not r:
+            return NO_BILLS
+        lines = r.get("extras_summary") or []
+        return {"lines": lines,
+                "note": "" if lines else "Nothing entered in the MSME tools yet; ask the user to fill in "
+                                         "production, budget or fuel tables in the Audit tab."}
+
+    tools = [get_audit_overview, get_findings, get_recommendations, carbon_footprint, cbam_exposure,
+             regulatory_lookup, get_alarms, get_msme_tool_indicators]
+    if HAVE_PROJECTION:
+        tools[5:5] = [project_next_months, project_month, check_forecast_reliability]
+    return tools
 
 
 SYSTEM_PROMPT = f"""You are an energy and carbon-compliance assistant for Indian MSMEs (factories and small
@@ -299,6 +326,8 @@ HARD RULES
   months) or project_month (one month) and present the low-mid-high range with the method named. NEVER refuse a projection because history is short: give the
   scenario range, label it a scenario, and say what extra bills would sharpen it. If asked how reliable the projections are, call
   check_forecast_reliability and report the grade and the average error.
+- For 'any problems / alerts / what should I watch', call get_alarms. For energy per unit of product, budget,
+  projects or Scope 1 the user entered in the tools tab, call get_msme_tool_indicators.
 - If no bills are loaded and the question is about their own consumption, tell them to upload bills in the
   'Read bills' tab. Rule questions need no bills.
 
@@ -307,4 +336,10 @@ STYLE
 - Reply in the user's language (English, Hindi, Marathi, Gujarati, Tamil and so on); keep tool names and
   figures exact.
 - Prefer concrete next steps (what to measure, whom to call, what to upload) over general advice.
+"""
+
+if not HAVE_PROJECTION:
+    SYSTEM_PROMPT += """
+NOTE: the projection tools are not installed in this copy of the app. If asked for a forecast or projection,
+say it is not available here; do not estimate one yourself.
 """
