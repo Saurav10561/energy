@@ -144,9 +144,38 @@ def _rng(lo, hi, decimals=0):
 
 
 # -------------------------------- solar ------------------------------------
+def _existing_solar(res, p, lat, lon, tv, add):
+    """Site already has solar: do not size a new system from net grid units. Say so, and (with a location) check
+    whether the existing plant produced what the site's sun should give."""
+    ex = res["kpi"]["solar"]
+    res.setdefault("hints", []).append(
+        f"The site already has {ex['cap']:.0f} kW of net-metered solar (it produced {ex['gen']:,.0f} kWh in "
+        f"{ex['month']}, of which {ex['export']:,.0f} kWh was exported). The billed units are net of exports, so "
+        "extra solar is not sized automatically. To test an addition, enter a size, yield and cost under the manual "
+        "override.")
+    if not (lat and lon and ex.get("cap") and ex.get("gen")):
+        return
+    Y, ysrc, yerr = solar_profile(lat, lon, user_annual=float(p.get("solar_yield") or 0))
+    if yerr or "PVGIS" not in ysrc:
+        return
+    m = int(str(ex["month"])[5:7])
+    expected = ex["cap"] * Y[m - 1]
+    ratio = ex["gen"] / expected if expected > 0 else 1.0
+    if ratio < 0.80:
+        add("Check why the existing solar plant is under-producing",
+            f"In {ex['month']} the {ex['cap']:.0f} kW plant generated {ex['gen']:,.0f} kWh, about {ratio:.0%} of the "
+            f"{expected:,.0f} kWh the site's sun should give. Common causes are dirty panels, inverter faults, "
+            "shading or tripped strings. One month of weather can explain part of a gap, so compare other months too.",
+            "Low", "none", None, None, "one month compared with PVGIS; not valued until more months are checked", None,
+            f"Expected = installed kW x {Y[m - 1]:.0f} kWh per kW for that month from {ysrc}.", "")
+
+
 def _solar(res, df, p, tv, unit, spend_year, add):
     lat, lon = p.get("lat") or 0, p.get("lon") or 0
     user_kwp = float(p.get("solar_kwp") or 0)
+    if res["kpi"].get("solar") and not user_kwp:
+        _existing_solar(res, p, lat, lon, tv, add)
+        return
     if not (lat and lon) and not user_kwp:
         res.setdefault("hints", []).append(
             "Enter the site latitude and longitude (Site location section) to get an automatic, "
@@ -173,7 +202,10 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     if user_kwp:
         kwp = user_kwp
     else:
-        fit = GEN_HAIRCUT * min(v / Y[m - 1] for m, v in day_kwh.items())
+        if len(day_kwh) < 6:     # a few months of daytime use say little about the low-sun months: size on the yearly average
+            fit = GEN_HAIRCUT * avg_day / (sum(Y) / 12)
+        else:
+            fit = GEN_HAIRCUT * min(v / Y[m - 1] for m, v in day_kwh.items())
         caps = []
         if p.get("roof_sqm"):
             caps.append(float(p["roof_sqm"]) / SQM_PER_KWP)
@@ -393,6 +425,9 @@ def _peak(res, df, p, add):
     lo, hi = yearly(0.10), yearly(0.20)
     if hi < 1:
         return
+    thin = len(recs) < 6
+    if thin:
+        lo = 0.0     # months that sat at the minimum billing demand save nothing, and they are not in the data yet
     per10 = 10 * rate * 12
     recent = df[df["max_demand_kva"].notna()].sort_values("month")
     jump = ""
@@ -431,6 +466,11 @@ def _peak(res, df, p, add):
                   "it is then set by the new, lower peak.")
         if not ratchet_known:
             detail += " The bill's own 75%-of-highest-demand line was not read, so treat the range as an upper estimate."
+    if thin:
+        tnote = (f"only {len(recs)} month(s) of recorded demand were read; months already at the minimum billing demand "
+                 "save nothing, so the low case is zero until 12 months of demand are entered")
+        note = note + "; " + tnote
+        detail += " " + tnote[0].upper() + tnote[1:] + "."
     add("Cap the demand peak (staggered starts, demand controller)", why, "Medium", "annual", lo, hi,
         note, None, detail, "Log the main incomer for 1 to 2 weeks to see which loads start together.")
     res["actions"][:] = [a for a in res["actions"] if not a["title"].startswith("Find out what causes the demand peak")]
@@ -449,6 +489,13 @@ def _efficiency(res, df, p, tv, unit, add_):
     units_year = float(res.get("annual_units") or float(u["units"].mean()) * 12)
     ann_n = int(res.get("annual_months") or 12)
     suffix = f"; yearly units scaled up from {ann_n} month(s)" if ann_n < 12 else ""
+    ex = res["kpi"].get("solar")
+    scale = 1.0
+    if ex and ex.get("billed_kwh") and ex.get("plant_kwh") and ex["plant_kwh"] > ex["billed_kwh"] > 0:
+        scale = ex["plant_kwh"] / ex["billed_kwh"]       # billed units are net of the site's own solar
+        units_year *= scale
+        suffix += (f"; plant load taken as {scale:.2f} x billed units because on-site solar supplies the rest "
+                   "(daytime savings may be worth less where solar already covers the load)")
     if units_year < 100000:
         return
     v = float(tv["v_avg"].mean())
@@ -515,6 +562,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"{MOTOR['share'][1]:.0%} of units) and are not measured; each unit saved is valued at {v:.2f}, the all-in "
             "price of an average-hour unit on the bills" + (f", less the {float(tv['rebate'].max()):.2f} consumption rebate a saved unit would lose" if "rebate" in tv.columns and tv["rebate"].max() > 0 else "")
             + (f". Yearly units are scaled up from {ann_n} month(s)" if ann_n < 12 else "")
+            + (f". Plant load is {scale:.2f} x the billed units because the site's own solar supplies part of it" if scale > 1 else "")
             + ". Sub-metering replaces these shares with measured values.")
 
 
@@ -542,5 +590,8 @@ def add_recommendations(res, df, p):
     _peak(res, df, p, add)
     _ppd(res, df, p, add)
     _efficiency(res, df, p, tv, unit, add)
+    if "grid_support_charge" in df.columns and df["grid_support_charge"].fillna(0).abs().sum() > 0:
+        res["assumptions"].append("The grid support charge on the bill is not included in the value of a saved unit, "
+                                  "because the bill does not say what it is charged on.")
     A.sort(key=lambda a: (ORDER[a["kind"]], -(a["hi"] or 0)))
     return res
