@@ -304,7 +304,7 @@ def analyze(df, p, temp_fn=None):
             z = mod_z(up["rate"])
             med = up["rate"].median()
             for i in up.index[z.abs() > 3.5]:
-                if up.loc[i, "month"] not in jumped:
+                if up.loc[i, "month"] not in jumped and abs(up.loc[i, "rate"] / med - 1) > 0.05:   # ignore gaps under 5%
                     F.append((CHECK, f"Cost per {unit} in {up.loc[i, 'month']} ({up.loc[i, 'rate']:.2f}) "
                                      f"is unusual compared with this client's other months (median {med:.2f})."))
 
@@ -1705,5 +1705,4 @@ with tab1:
                                  else f"History charts could not be read: {e}")
         rows = rows_from_responses(responses, add_history, MKT["demand_unit"])
         if rows:
-            st.session_state["base"] = pd.DataFrame(rows).reindex(columns=READER_COLS)
-            st.s
+            st.session_state["base
