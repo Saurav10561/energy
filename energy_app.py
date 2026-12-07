@@ -1363,6 +1363,7 @@ def show_audit(df):
     st.divider()
     st.subheader("MSME tools")
     render_suite(res)
+    st.session_state["audit_res"] = res          # the assistant tab reads this
 
     st.divider()
     st.subheader("Final report")
@@ -1436,7 +1437,46 @@ def show_audit(df):
                 st.error("Gemini quota used up. Try again later." if is_quota_error(e) else f"AI notes failed: {e}")
 
 
-tab1, tab2 = st.tabs(["1. Read bills", "2. Audit"])
+def render_chat():
+    """Chat tab. Code does every calculation (chat_assistant tools); Gemini only picks tools and explains."""
+    try:
+        from chat_assistant import make_tools, SYSTEM_PROMPT
+    except Exception as e:
+        st.error(f"The assistant could not load: {e}")
+        return
+    st.caption("Ask about your bills, savings, alerts, carbon figures or Indian rules. Every number comes from the "
+               "audit; open the Audit tab once so it has your bills.")
+    log = st.session_state.setdefault("chat_log", [])
+    for role, text in log:
+        st.chat_message("user" if role == "user" else "assistant").write(text)
+    q = st.chat_input("Ask a question")
+    if not q:
+        return
+    st.chat_message("user").write(q)
+    client = gemini_client()
+    if client is None:
+        return
+    hist = [types.Content(role=("user" if r == "user" else "model"), parts=[types.Part(text=t)])
+            for r, t in log[-12:]]
+    try:
+        ai_spend()
+        chat = client.chats.create(
+            model=GEMINI_MODEL, history=hist,
+            config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.2,
+                                               tools=make_tools(lambda: st.session_state.get("audit_res"))))
+        with st.spinner("Checking your audit..."):
+            answer = chat.send_message(q).text or "I could not produce an answer. Please rephrase the question."
+    except AICapReached as e:
+        st.error(str(e))
+        return
+    except Exception as e:
+        st.error("The AI quota is used up. Try again later." if is_quota_error(e) else f"The assistant failed: {e}")
+        return
+    log += [("user", q), ("assistant", answer)]
+    st.chat_message("assistant").write(answer)
+
+
+tab1, tab2, tab3 = st.tabs(["1. Read bills", "2. Audit", "3. Ask the assistant"])
 
 with tab1:
     st.caption("Upload bill PDFs or photos. MSEDCL PDFs are read directly with no AI call; anything else "
@@ -1549,6 +1589,9 @@ with tab2:
         st.info("Read some bills or upload a CSV in the first tab to start.")
     else:
         show_audit(audit_df)
+
+with tab3:
+    render_chat()
 
 with save_slot:
     st.download_button("Download my entries", pack_entries(st.session_state),
