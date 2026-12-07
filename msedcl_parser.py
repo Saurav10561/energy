@@ -96,6 +96,10 @@ def classify_pages(pdf):
             pages["charges"] = p
         elif re.search(r"TOD\s*Slot\s*Rebate", txt, re.I):
             pages["tod"] = p
+        elif re.search(r"Rooftop\s*RE\s*Energy|Export\s*/?\s*Generation\s*Meter", txt, re.I):
+            pages["solar"] = p
+        elif re.search(r"Total\s*Solar\s*Generation|Incremental\s*Consumption\s*Rebate\s*if", txt, re.I):
+            pages["notes"] = p
         elif re.search(r"BILL\s*OF\s*SUPPLY", txt, re.I):
             pages["front"] = p
     return pages
@@ -116,6 +120,20 @@ def parse_front(p, out, notes):
     m = re.search(r"BILL\s*DATE\s*(\d\d/\d\d/\d{4})", txt)
     if m:
         out["bill_date"] = m.group(1)
+    m = re.search(r"Solar\s*Conn\.?\s*/?\s*Type\s*:?\s*(Yes|No)", txt, re.I)
+    if m:
+        out["solar_connected"] = m.group(1).lower() == "yes"
+    out["net_metering"] = bool(re.search(r"Net\s*Metering", txt, re.I))
+    # the OCR layer can interleave the capacity digits with the label ("Capacit8y5:0" = 850)
+    ws = p.extract_words()
+    for i, w in enumerate(ws):
+        if w["text"].lower().startswith("capacit") and i and ws[i - 1]["text"].lower() == "solar":
+            digits = re.sub(r"\D", "", w["text"])
+            if not digits and i + 1 < len(ws) and re.fullmatch(r"\d+", ws[i + 1]["text"]):
+                digits = ws[i + 1]["text"]
+            if digits:
+                out["solar_capacity_kw"] = float(digits)
+            break
 
 
 def parse_consumption(p, out, notes):
@@ -150,7 +168,7 @@ def parse_consumption(p, out, notes):
     out["multiplying_factor"] = mf
 
     calc_kwh = (cur_kwh - prev_kwh) * mf if cur_kwh and prev_kwh else None
-    calc_kvah = (cur_kvah - prev_kvah) * mf if cur_kvah and prev_kvah else None
+    calc_kvah = None   # the kVAh reading cell is blank on some bills; never take the RKVAH column instead
 
     printed = []
     if tot:
@@ -163,16 +181,22 @@ def parse_consumption(p, out, notes):
         out["rkvah_lag"], out["rkvah_lead"], md_kw, md_kva = printed[2], printed[3], printed[4], printed[5]
     elif len(printed) >= 5:
         md_kva = printed[-1]
-    # repair printed totals with the meter readings (the bill rounds to whole units)
-    if calc_kwh is not None and (kwh is None or abs(kwh - round(calc_kwh)) > 1):
-        if kwh is not None:
-            notes.append(f"kWh printed {kwh:,.0f} but readings give {calc_kwh:,.0f}; used readings.")
+    # Printed totals are net of solar/net-metering adjustments, and the kVAh reading column can be blank,
+    # so the printed row wins. Readings are only a fallback when the printed value is missing.
+    if kwh is None and calc_kwh is not None:
         kwh = round(calc_kwh)
-    if calc_kvah is not None and (kvah is None or abs(kvah - round(calc_kvah)) > 1):
-        if kvah is not None:
-            notes.append(f"kVAh printed {kvah:,.0f} but readings give {calc_kvah:,.0f}; used readings.")
+        notes.append("kWh total was unreadable; used meter readings (gross of any solar adjustment).")
+    if kvah is None and calc_kvah is not None:
         kvah = round(calc_kvah)
+        notes.append("kVAh total was unreadable; used meter readings.")
     out["kwh"], out["kvah"] = kwh, kvah
+    adj = row(r"^Adjustment")
+    if adj:
+        a = numbers_in(adj, 100)
+        if a and a[0] < 0:
+            out["solar_adjustment_kwh"] = abs(a[0])
+    if calc_kwh is not None:
+        out["import_kwh"] = round(calc_kwh)      # gross grid import before any solar/export adjustment
     if md_kva is not None:
         out["max_demand"] = md_kva
         out["demand_unit"] = "kVA"
@@ -352,6 +376,93 @@ def parse_tod(p, out, notes):
     out["tod_amounts_nonzero"] = amts
 
 
+
+def parse_solar(pages, out, notes):
+    """Existing rooftop/captive solar: generation, export and the plant's real consumption."""
+    n = pages.get("notes")
+    if n is not None:
+        txt = n.extract_text() or ""
+        m = re.search(r"otal\s*Solar\s*Generation\s*Units\s*:?\s*([\d,]+)", txt, re.I)
+        if m:
+            out["solar_gen_kwh"] = float(m.group(1).replace(",", ""))
+        m = re.search(r"Incremental\s*Consumption\s*Rebate.*?Rs\.?\s*([\d,]+(?:\.\d+)?)\s*/\s*after.*?on\s*units\s*([\d,]+)",
+                      txt, re.I | re.S)
+        if m and float(m.group(2).replace(",", "")) > 0:
+            out["rebate_rate"] = round(float(m.group(1).replace(",", "")) / float(m.group(2).replace(",", "")), 4)
+        m = re.search(r"Ref\s*\w*onsumption\s*:?\s*([\d,]+)", txt, re.I)
+        if m:
+            out["rebate_ref_units"] = float(m.group(1).replace(",", ""))
+    sp = pages.get("solar")
+    if sp is not None:
+        lines = group_lines(sp)
+        i = find_line(lines, r"^TOTAL")
+        if i is not None:
+            ints = [int(d) for w in lines[i] for d in [re.sub(r"\D", "", w["text"])] if d]
+            if len(ints) >= 2 and ints[0] >= ints[1]:
+                out["import_kwh"], out["export_kwh"] = float(ints[0]), float(ints[1])
+    if out.get("solar_gen_kwh") and out.get("kwh"):
+        out["plant_kwh"] = out["kwh"] + out["solar_gen_kwh"]     # billed kWh is net of export
+    if out.get("import_kwh") and out.get("export_kwh") and out.get("kwh"):
+        if abs(out["import_kwh"] - out["export_kwh"] - out["kwh"]) > 5:
+            notes.append(f"Import {out['import_kwh']:,.0f} minus export {out['export_kwh']:,.0f} does not equal the "
+                         f"billed {out['kwh']:,.0f} kWh; check the solar figures.")
+
+
+def parse_history(pages, out, notes):
+    """12-month kVAh and power-factor charts. The values come from the PDF's text layer, which may be OCR, so the
+    latest bar must equal the billed kVAh and each month is range-checked. Demand is a line graphic with no text
+    and is not read here."""
+    f, c = pages.get("front"), pages.get("consumption")
+    cur = out.get("month")
+    if f is None or not cur or not out.get("kvah"):
+        return []
+    y, mth = int(cur[:4]), int(cur[5:7])
+    months = []
+    for k in range(11, -1, -1):
+        mm = mth - k
+        yy = y + (mm - 1) // 12
+        months.append(f"{yy}-{(mm - 1) % 12 + 1:02d}")
+    digs = sorted((ch for ch in f.chars if not ch.get("upright", True) and ch["text"].isdigit() and ch["size"] < 20),
+                  key=lambda ch: ch["x0"])
+    groups, last = [], None
+    for ch in digs:
+        if last is None or ch["x0"] - last > 4:
+            groups.append([])
+        groups[-1].append(ch)
+        last = ch["x0"]
+    bars = [(g[0]["x0"], int("".join(ch["text"] for ch in sorted(g, key=lambda ch: -ch["top"]))))
+            for g in groups if len(g) >= 4]
+    if len(bars) < 8:
+        notes.append(f"12-month kVAh chart not read ({len(bars)} bar labels found).")
+        return []
+    # the bars are evenly spaced; the last blue bar is the billed month, so anchor on it and on the first label
+    x_last = bars[-2][0] if abs(bars[-1][1] - out["kvah"]) > 1 else bars[-1][0]
+    if abs(max(v for x, v in bars if abs(x - x_last) < 4) - out["kvah"]) > 1:
+        notes.append("12-month kVAh chart not used: its last blue bar does not match the billed kVAh.")
+        return []
+    x_first = bars[0][0]
+    step = (x_last - x_first) / 11
+    cur_bars = [None] * 12
+    for i in range(12):
+        near = [v for x, v in bars if abs(x - (x_first + i * step)) < 4]
+        cur_bars[i] = float(near[0]) if near else None
+    got = sorted(v for v in cur_bars if v)
+    med = got[len(got) // 2]
+    pfs = [None] * 12      # the chart's power-factor labels lose their decimal point or digits in the text layer
+    hist = []
+    skipped = []
+    for m_, v, pf in zip(months[:-1], cur_bars[:-1], pfs[:-1]):
+        if v is None or not (0.3 * med <= v <= 3 * med):
+            skipped.append(m_)
+            continue
+        hist.append({"month": m_, "kvah": float(v), "power_factor": pf})
+    notes.append(f"{len(hist)} earlier months were read from the bill's 12-month charts (kVAh). "
+                 "The PDF text layer can misread a digit and one wrong digit passes silently, so check each value "
+                 "against the chart before relying on them."
+                 + (f" Left out (label missing from the PDF text): {', '.join(skipped)}." if skipped else ""))
+    return hist
+
+
 # ------------------------------ validation/repair ------------------------------
 def reconcile(out, raw, notes, problems):
     """Use the bill's own formulas to confirm or repair values. Never invents a value:
@@ -400,7 +511,7 @@ def reconcile(out, raw, notes, problems):
         d_rate = tr[3] if len(tr) > 3 else None
         # amounts: prefer units*rate when it matches within 0.05 else trust the amount if the rate*units is off
         for z, (u, r, a) in {"C": (tu[2], c_rate, c_amt), "D": (tu[3], d_rate, d_amt)}.items():
-            if r is not None and a is not None and abs(round(u * r, 2) - a) > TOL:
+            if r is not None and a is not None and abs(round(u * r, 2) - a) > max(TOL, 0.011 * u):
                 calc = round(u * r, 2)
                 notes.append(f"TOD zone {z}: printed {a:,.2f}, units x rate = {calc:,.2f}; used the calculation.")
                 if z == "C":
@@ -540,12 +651,21 @@ def parse_msedcl_pdf(src):
                 raw = parse_charges(pages["charges"], out, notes)
             if "tod" in pages:
                 parse_tod(pages["tod"], out, notes)
+            hist = []
     except Exception as e:                      # corrupted or unusual file
         return {"ok": False, "current": out, "notes": notes, "problems": [f"Parser error: {e}"]}
     if not problems:
         reconcile(out, raw, notes, problems)
     elif raw:
         reconcile(out, raw, notes, problems)
+    hist = []
+    try:
+        with pdfplumber.open(io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else src) as pdf2:
+            pg = classify_pages(pdf2)
+            parse_solar(pg, out, notes)
+            hist = parse_history(pg, out, notes)
+    except Exception as e:
+        notes.append(f"Solar and chart extras could not be read: {e}")
     hard = [p for p in problems if not p.startswith(("Tax on sale", "Printed PF"))]
     # map to the app's reader columns
     out["source"] = "msedcl_parser"
@@ -554,7 +674,7 @@ def parse_msedcl_pdf(src):
     out["subsidy_rebate"] = None
     out["arrears"] = None
     return {"ok": not hard and out.get("kwh") is not None and out.get("total_current_charges") is not None,
-            "current": out, "notes": notes, "problems": problems}
+            "current": out, "notes": notes, "problems": problems, "history": hist}
 
 
 if __name__ == "__main__":
@@ -577,7 +697,8 @@ APP_COLS = ["month", "kwh", "kvah", "total_current_charges", "amount_payable", "
             "contract_demand", "billed_demand", "demand_rate", "energy_rate", "min_billing_pct",
             "pct75_highest_md", "pct75_highest_md_month", "ed_pct", "grid_support_charge",
             "incremental_rebate", "bulk_rebate", "lf_incentive", "rebate_rate",
-            "demand_unit", "power_factor", "tariff_category", "source"]
+            "demand_unit", "power_factor", "tariff_category", "source",
+            "solar_capacity_kw", "solar_gen_kwh", "export_kwh", "import_kwh"]
 
 
 def to_app_row(res):
