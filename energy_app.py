@@ -304,7 +304,7 @@ def analyze(df, p, temp_fn=None):
             z = mod_z(up["rate"])
             med = up["rate"].median()
             for i in up.index[z.abs() > 3.5]:
-                if up.loc[i, "month"] not in jumped and abs(up.loc[i, "rate"] / med - 1) > 0.05:   # ignore gaps under 5%
+                if up.loc[i, "month"] not in jumped:
                     F.append((CHECK, f"Cost per {unit} in {up.loc[i, 'month']} ({up.loc[i, 'rate']:.2f}) "
                                      f"is unusual compared with this client's other months (median {med:.2f})."))
 
@@ -1705,4 +1705,61 @@ with tab1:
                                  else f"History charts could not be read: {e}")
         rows = rows_from_responses(responses, add_history, MKT["demand_unit"])
         if rows:
-            st.session_state["base
+            st.session_state["base"] = pd.DataFrame(rows).reindex(columns=READER_COLS)
+            st.session_state["notes"] = notes_all
+            st.session_state["gen"] += 1
+
+    if st.session_state.get("notes"):
+        with st.expander("Checks and repairs made while reading the bills"):
+            for fname, n in st.session_state["notes"]:
+                st.write(f"**{fname}:** {n}")
+
+    _tc, _te = MK.csv_template(MKT["name"])
+    st.download_button("Download a blank CSV template for this market", pd.DataFrame([_te], columns=_tc).to_csv(index=False),
+                       "bills_template.csv", "text/csv")
+    csv_file = st.file_uploader("...or upload a CSV you already have", type="csv")
+    if csv_file is None:
+        st.session_state["csv_name"] = None
+    elif st.session_state.get("csv_name") != csv_file.name:
+        st.session_state["csv_name"] = csv_file.name
+        st.session_state["base"] = pd.read_csv(csv_file)
+        st.session_state["gen"] += 1
+
+    st.session_state["audit_df"] = None
+    base = st.session_state.get("base")
+    if base is not None:
+        st.subheader("Check these numbers against the bills")
+        st.caption("Double-click a cell to fix it. You can add or delete rows.")
+        edited = st.data_editor(base, num_rows="dynamic", key=f"editor{st.session_state['gen']}")
+        st.session_state["edited_bills"] = edited
+        try:
+            audit_df = to_audit(edited)
+            st.session_state["audit_df"] = audit_df
+            if "demand_unit" in audit_df.columns:
+                units = audit_df["demand_unit"].dropna().unique().tolist()
+                if units:
+                    st.info("Demand unit on the bills: " + ", ".join(map(str, units)))
+            st.success(f"{len(audit_df)} month(s) ready. Open the Audit tab.")
+            if audit_df["units"].notna().sum() < 12:
+                st.info(f"Only {int(audit_df['units'].notna().sum())} month(s) of usage were read, so yearly savings are "
+                        "scaled up from them and can be off by 10% or more. Tick the 12-month charts option above and "
+                        "read the bills again for a full year.")
+            st.download_button("Download clean CSV",
+                               audit_df.drop(columns=["source"], errors="ignore").to_csv(index=False),
+                               "bills_clean.csv", "text/csv")
+        except Exception as e:
+            st.error(f"Fix the table first: {e}")
+
+with tab2:
+    audit_df = st.session_state.get("audit_df")
+    if audit_df is None:
+        st.info("Read some bills or upload a CSV in the first tab to start.")
+    else:
+        show_audit(audit_df)
+
+with tab3:
+    render_chat()
+
+with save_slot:
+    st.download_button("Download my entries", pack_entries(st.session_state),
+                       f"my_entries_{date.today():%Y%m%d}.json", "application/json")
