@@ -354,7 +354,13 @@ def buyer_pack(res, production_total, grid_ef, scope1_t, renewable_pct, water_kl
         rows.append({"indicator": ind, "value": val if val is not None else "Not provided", "unit": unit, "basis": basis})
 
     kwh = float(kw["kwh"].sum()) if len(kw) else None
-    add("Electricity consumed", round(kwh) if kwh else None, "kWh", f"{len(kw)} bill month(s)")
+    sol = res.get("kpi", {}).get("solar")
+    add("Electricity drawn from the grid (net of exports)" if sol else "Electricity consumed",
+        round(kwh) if kwh else None, "kWh", f"{len(kw)} bill month(s)")
+    if sol:
+        add(f"On-site solar generation ({sol['month']} only)", round(sol["gen"]), "kWh", "generation meters on the bill")
+        add(f"Total electricity used incl. on-site solar ({sol['month']} only)", round(sol["plant_kwh"]), "kWh",
+            "billed kWh + solar generation")
     add("Share of renewable electricity", renewable_pct if renewable_pct is not None else None, "%", "entered by preparer")
     s2 = kwh / 1000 * grid_ef if kwh and grid_ef > 0 else None
     add("Scope 2 emissions", round(s2, 2) if s2 is not None else None, "tCO2e", "kWh x grid factor entered")
@@ -748,6 +754,10 @@ def render_suite(res):
         bk = c5.number_input("Battery size (kWh)", min_value=0.0, value=0.0)
         bc = c6.number_input("Battery cost per kWh", min_value=0.0, value=0.0)
         shv = st.number_input("Peak the battery would shave (kVA)", min_value=0.0, value=0.0)
+        if res.get("kpi", {}).get("solar"):
+            sx = res["kpi"]["solar"]
+            st.info(f"The site already has {sx['cap']:.0f} kW of solar. Billed units are net of what it supplies, so "
+                    "this sizer under-states the daytime load. Treat its result as a rough check for an addition only.")
         if kwp > 0 and yld > 0:
             rate = variable_rate(res)
             r = solar_battery(kwp, yld, float(res.get("annual_units") or float(u["units"].mean()) * 12), dsh, rate, sc, bk, bc, shv,
