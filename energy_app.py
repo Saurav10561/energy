@@ -18,7 +18,8 @@ NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", 
             "tcs", "pf_adjustment", "subsidy_rebate", "prompt_payment_discount", "billed_demand",
             "demand_rate", "energy_rate", "min_billing_pct", "pct75_highest_md", "ed_pct",
             "tod_a_units", "tod_b_units", "tod_c_units", "tod_d_units", "tod_c_rate", "tod_d_rate",
-            "grid_support_charge", "incremental_rebate", "bulk_rebate", "lf_incentive", "rebate_rate"]
+            "grid_support_charge", "incremental_rebate", "bulk_rebate", "lf_incentive", "rebate_rate",
+            "solar_capacity_kw", "solar_gen_kwh", "export_kwh", "import_kwh"]
 ITEMS = ["fixed_charge", "demand_charge", "wheeling_charge", "energy_charge", "tod_charge",
          "fuel_adjustment", "duty_tax", "tax_on_sale", "grid_support_charge", "excess_demand", "tcs",
          "pf_adjustment", "incremental_rebate", "bulk_rebate", "lf_incentive"]   # credits are negative amounts
@@ -41,7 +42,8 @@ READER_COLS = ["month", "kwh", "kvah", "total_current_charges", "amount_payable"
                "energy_rate", "min_billing_pct", "pct75_highest_md", "ed_pct", "demand_unit",
                "power_factor", "tariff_category", "tod_a_units", "tod_b_units", "tod_c_units",
                "tod_d_units", "tod_c_rate", "tod_d_rate", "grid_support_charge", "incremental_rebate", "bulk_rebate",
-               "lf_incentive", "rebate_rate", "pct75_highest_md_month", "source"]
+               "lf_incentive", "rebate_rate", "pct75_highest_md_month", "source",
+               "solar_capacity_kw", "solar_gen_kwh", "export_kwh", "import_kwh"]
 
 READER_PROMPT = """You are reading an electricity bill. Return ONLY JSON in this shape:
 {
@@ -60,7 +62,8 @@ READER_PROMPT = """You are reading an electricity bill. Return ONLY JSON in this
   "tod_c_rate": number, "tod_d_rate": number,
   "grid_support_charge": number, "incremental_rebate": number, "bulk_rebate": number,
   "lf_incentive": number, "rebate_rate": number,
-  "pct75_highest_md": number, "pct75_highest_md_month": "JUN", "ed_pct": number
+  "pct75_highest_md": number, "pct75_highest_md_month": "JUN", "ed_pct": number,
+  "solar_capacity_kw": number, "solar_gen_kwh": number, "export_kwh": number, "import_kwh": number
  },
  "history": [{"month": "YYYY-MM", "kvah": number, "power_factor": number, "max_demand": number}]
 }
@@ -70,6 +73,9 @@ sale, wheeling and the time-of-day (TOD) adjustment are separate fields. Prompt 
 is its own field and is NOT a subsidy. pf_adjustment is positive for a penalty and negative for
 an incentive. subsidy_rebate is positive when it reduces the bill. Grid support charge is its own debit field. Consumption rebates and the load factor
 incentive are credits: give incremental_rebate, bulk_rebate and lf_incentive as NEGATIVE numbers.
+solar_capacity_kw is the "Solar Capacity" on the first page, solar_gen_kwh the "Total Solar Generation Units",
+export_kwh and import_kwh the TOTAL row of the Rooftop RE Energy Settlement table; use null if the bill has no solar.
+Note that "kwh" must be the printed Total Consumption (net of any solar adjustment), not the gross meter difference.
 pct75_highest_md is the number printed beside "75% of highest demand in the preceding 11 months"
 and pct75_highest_md_month its month. ed_pct is the electricity duty rate in %. Copy printed values only;
 never calculate or guess. If the bill bills energy on kVAh, put the kVAh in "kvah".
@@ -356,6 +362,23 @@ def analyze(df, p, temp_fn=None):
             if exp > 0 and abs(r["demand_charge"] - exp) > 0.03 * exp:
                 F.append((CHECK, f"Demand charge in {r['month']} was {r['demand_charge']:,.0f}, but "
                                  f"{billing:.1f} billing demand at {p['demand_rate']:g} would be {exp:,.0f}."))
+
+    # ----- existing on-site solar (net metering): billed units are net of exports -----
+    if "solar_gen_kwh" in df.columns and df["solar_gen_kwh"].fillna(0).gt(0).any():
+        sr = df[df["solar_gen_kwh"].fillna(0) > 0].iloc[-1]
+        gen = float(sr["solar_gen_kwh"])
+        exp_ = float(sr["export_kwh"]) if pd.notna(sr.get("export_kwh")) else 0.0
+        capk = float(sr["solar_capacity_kw"]) if pd.notna(sr.get("solar_capacity_kw")) else 0.0
+        billed_kwh = float(sr["kwh"]) if pd.notna(sr.get("kwh")) and sr["kwh"] > 0 else 0.0
+        if billed_kwh > 0:
+            plant = billed_kwh + gen
+            K["solar"] = dict(cap=capk, gen=gen, export=exp_, self_used=gen - exp_, billed_kwh=billed_kwh,
+                              plant_kwh=plant, month=str(sr["month"]))
+            F.append((OK, f"Existing solar: {capk:.0f} kW installed. In {sr['month']} it generated {gen:,.0f} kWh, "
+                          f"exported {exp_:,.0f} kWh and used {gen - exp_:,.0f} kWh on site. The billed {unit} are net "
+                          f"of that, so the plant actually used about {plant:,.0f} kWh ({gen / billed_kwh * 100:.0f}% "
+                          f"more than the {billed_kwh:,.0f} kWh billed). Load shares for efficiency measures are "
+                          "applied to this larger figure."))
 
     # ----- contract demand -----
     obs = df[df["max_demand_kva"].notna()]
@@ -1421,8 +1444,9 @@ with tab1:
                "twice, the rows are merged.")
     files = st.file_uploader("Bill photos or PDFs", type=["jpg", "jpeg", "png", "pdf"],
                              accept_multiple_files=True)
-    add_history = st.checkbox("Also read the 12-month charts from the latest bill with AI (1 API call). "
-                              "kVAh and power factor are exact; demand is approximate.", value=False)
+    add_history = st.checkbox("Also add the 12-month charts from the latest bill. MSEDCL PDFs are read from the PDF "
+                              "text with no AI call (kVAh only; check each value against the chart, the text layer "
+                              "can misread a digit). Other bills use 1 AI call; demand is approximate.", value=False)
 
     if files and st.button("Read bills"):
         responses, blobs, notes_all, client, quota_hit = [], {}, [], None, False
@@ -1440,7 +1464,8 @@ with tab1:
                         notes_all.append((f.name, "Parser could not reconcile this bill (" +
                                           "; ".join(r["problems"]) + "), so it goes to the AI reader."))
                 if row is not None:
-                    responses.append((f.name, {"current": row, "history": []}))
+                    responses.append((f.name, {"current": row, "history": r.get("history") or [],
+                                               "history_from_parser": True}))
                     continue
                 if quota_hit:
                     st.error(f"Skipped {f.name}: the Gemini quota is used up.")
@@ -1461,8 +1486,13 @@ with tab1:
                 def mkey(item):
                     return str(item[1].get("current", {}).get("month") or "")
                 latest = max(responses, key=mkey)
-                client = client or gemini_client()
-                if client and latest[0] in blobs:
+                if latest[1].get("history"):
+                    pass            # already read from the PDF text; no AI call needed
+                else:
+                    client = client or gemini_client()
+                if latest[1].get("history"):
+                    pass
+                elif client and latest[0] in blobs:
                     try:
                         hist = read_history(client, latest[0], blobs[latest[0]]).get("history") or []
                         latest[1]["history"] = hist
