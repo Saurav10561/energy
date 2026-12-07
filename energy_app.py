@@ -13,6 +13,11 @@ from msme_suite import render_suite, pack_entries, unpack_entries, SAVE_EDITOR_K
 from access import UsageStore, parse_codes, check_login, ADMIN_LABEL
 import markets as MK
 from us_tools import render_us_tools
+try:
+    from projection import project_series, backtest, make_projection_chart, METHOD_LABEL
+    HAVE_PROJ = True
+except ImportError:          # projection.py missing: the report is built without the projection section
+    HAVE_PROJ = False
 
 NUM_COLS = ["kwh", "kvah", "units", "amount", "gross_amount", "max_demand_kva", "contracted_kva",
             "power_factor", "total_current_charges", "fixed_charge", "demand_charge", "wheeling_charge",
@@ -778,6 +783,13 @@ def build_xlsx(res, ctx):
             b = res["breakdown"].copy()
             b["item"] = b["item"].map(LABEL)
             b.to_excel(xw, sheet_name="Cost breakdown", index=False)
+        if ctx.get("proj_on"):
+            try:
+                pj = project_series(res, ctx["proj_months"], ctx["proj_change"])
+                if not pj.empty:
+                    pj.to_excel(xw, sheet_name="Projection", index=False)
+            except Exception:
+                pass
     return out.getvalue()
 
 
@@ -1137,6 +1149,8 @@ def build_pdf(res, ctx, summary, params):
                     "both reduce kWh), so the combined figure is an upper estimate.", small)]
     else:
         S += [rec_head, P("No action stands out from the data supplied.")]
+        for h_ in res.get("hints", []):
+            S += [Paragraph("&bull; " + escape(h_), small)]
 
 
     gaps = []
@@ -1166,6 +1180,34 @@ def build_pdf(res, ctx, summary, params):
                 rows_.append([P(f"{v:,.2f}" if isinstance(v, float) else str(v), cell) for v in r_])
             blk += [Spacer(1, 3), table(rows_, [17 * cm / ncol] * ncol)]
         S += blk
+    if ctx.get("proj_on"):
+        try:
+            pj = project_series(res, ctx["proj_months"], ctx["proj_change"])
+            if not pj.empty:
+                bt = backtest(res)
+                S += [Paragraph("Projection: next months", h2)]
+                rows = [[Paragraph(h, cellb) for h in
+                         ("Month", f"Units ({unit}) low / mid / high", f"Bill ({cur}) low / mid / high", "Method")]]
+                for x in pj.itertuples():
+                    bill = ("-" if pd.isna(x.bill_mid) else
+                            f"{x.bill_low:,.0f} / {x.bill_mid:,.0f} / {x.bill_high:,.0f}")
+                    rows.append([P(x.month, cell),
+                                 P(f"{x.units_low:,.0f} / {x.units_mid:,.0f} / {x.units_high:,.0f}", cell),
+                                 P(bill, cell), P(METHOD_LABEL[x.method], cell)])
+                S += [table(rows, [2.2 * cm, 5.3 * cm, 5.3 * cm, 4.2 * cm]), Spacer(1, 4),
+                      pic(make_projection_chart(res, pj, unit), 14 * cm)]
+                note = ("Fixed and demand charges are held at the latest bill and per-unit charges at the latest "
+                        "rates; a tariff or fuel-adjustment change or a new demand peak would move these figures. ")
+                if ctx.get("proj_change"):
+                    note += f"An activity change of {ctx['proj_change']:+.0f}% was applied. "
+                if bt.get("n_tests"):
+                    note += (f"Back-test grade: {bt['grade']} (average error {bt['mape_units']:.0f}% on units). "
+                             + bt["note"])
+                else:
+                    note += "Too few bills to back-test, so treat this as a scenario, not a forecast."
+                S += [P(note, small)]
+        except Exception as e:
+            S += [P(f"Projection could not be added: {e}", small)]
     S += [Paragraph("Next steps", h2)] + [Paragraph("&bull; " + escape(x), body) for x in steps]
 
     S += [Paragraph("Assumptions", h2)]
@@ -1460,6 +1502,9 @@ def show_audit(df):
         contact = st.text_input("Contact details (optional)")
         logo_file = st.file_uploader("Logo (optional)", type=["png", "jpg", "jpeg"], key="logo")
         polish = st.checkbox("Polish the executive summary with AI (numbers are checked)", value=False)
+        proj_on = st.checkbox("Include bill projection in the report", value=True, disabled=not HAVE_PROJ)
+        proj_months = st.slider("Months to project", 1, 12, 6)
+        proj_change = st.number_input("Expected change in activity (%)", min_value=-50.0, max_value=100.0, value=0.0)
 
     params = {"energy_rate": energy_rate, "demand_rate": demand_rate, "min_pct": min_pct, "rebate_rate": rebate_rate,
               "use_weather": use_weather, "lat": lat, "lon": lon, "pf_target": pf_target,
@@ -1542,7 +1587,9 @@ def show_audit(df):
                    "currency": re.sub(r"\d", "", currency).strip() or MKT["currency"],
                    "tariff_notes": tariff_notes.strip(), "costs": costs,
                    "company": company.strip(), "contact": contact.strip(),
-                   "logo": logo_file.getvalue() if logo_file is not None else None}
+                   "logo": logo_file.getvalue() if logo_file is not None else None,
+                   "proj_on": bool(proj_on and HAVE_PROJ), "proj_months": int(proj_months),
+                   "proj_change": float(proj_change)}
             summary = build_summary(res, ctx)
             if polish:
                 client = gemini_client()
@@ -1655,111 +1702,4 @@ with tab1:
     if files and st.button("Read bills"):
         responses, blobs, notes_all, client, quota_hit = [], {}, [], None, False
         with st.spinner("Reading bills..."):
-            for f in files:
-                data = f.getvalue()
-                blobs[f.name] = data
-                row = None
-                if f.name.lower().endswith(".pdf") and MKT["has_msedcl"]:
-                    r = parse_msedcl_pdf(data)
-                    if r["ok"]:
-                        row = to_app_row(r)
-                        notes_all += [(f.name, n) for n in r["notes"]]
-                    elif r["problems"] and not r["problems"][0].startswith("Not an MSEDCL"):
-                        notes_all.append((f.name, "Parser could not reconcile this bill (" +
-                                          "; ".join(r["problems"]) + "), so it goes to the AI reader."))
-                if row is not None:
-                    responses.append((f.name, {"current": row, "history": r.get("history") or [],
-                                               "history_from_parser": True}))
-                    continue
-                if quota_hit:
-                    st.error(f"Skipped {f.name}: the Gemini quota is used up.")
-                    continue
-                client = client or gemini_client()
-                if client is None:
-                    continue
-                try:
-                    responses.append((f.name, read_bill(client, f.name, data, MKT["name"])))
-                except Exception as e:
-                    if is_quota_error(e):
-                        quota_hit = True
-                        st.error(f"Gemini quota used up while reading {f.name}. Bills already read are kept; "
-                                 "try again after the delay shown in the error, or switch the model/enable billing.")
-                    else:
-                        st.error(f"Could not read {f.name}: {e}")
-            if add_history and responses and not quota_hit:
-                def mkey(item):
-                    return str(item[1].get("current", {}).get("month") or "")
-                latest = max(responses, key=mkey)
-                if latest[1].get("history"):
-                    pass            # already read from the PDF text; no AI call needed
-                else:
-                    client = client or gemini_client()
-                if latest[1].get("history"):
-                    pass
-                elif client and latest[0] in blobs:
-                    try:
-                        hist = read_history(client, latest[0], blobs[latest[0]], MKT["name"]).get("history") or []
-                        latest[1]["history"] = hist
-                    except Exception as e:
-                        st.error("History charts skipped: Gemini quota used up." if is_quota_error(e)
-                                 else f"History charts could not be read: {e}")
-        rows = rows_from_responses(responses, add_history, MKT["demand_unit"])
-        if rows:
-            st.session_state["base"] = pd.DataFrame(rows).reindex(columns=READER_COLS)
-            st.session_state["notes"] = notes_all
-            st.session_state["gen"] += 1
-
-    if st.session_state.get("notes"):
-        with st.expander("Checks and repairs made while reading the bills"):
-            for fname, n in st.session_state["notes"]:
-                st.write(f"**{fname}:** {n}")
-
-    _tc, _te = MK.csv_template(MKT["name"])
-    st.download_button("Download a blank CSV template for this market", pd.DataFrame([_te], columns=_tc).to_csv(index=False),
-                       "bills_template.csv", "text/csv")
-    csv_file = st.file_uploader("...or upload a CSV you already have", type="csv")
-    if csv_file is None:
-        st.session_state["csv_name"] = None
-    elif st.session_state.get("csv_name") != csv_file.name:
-        st.session_state["csv_name"] = csv_file.name
-        st.session_state["base"] = pd.read_csv(csv_file)
-        st.session_state["gen"] += 1
-
-    st.session_state["audit_df"] = None
-    base = st.session_state.get("base")
-    if base is not None:
-        st.subheader("Check these numbers against the bills")
-        st.caption("Double-click a cell to fix it. You can add or delete rows.")
-        edited = st.data_editor(base, num_rows="dynamic", key=f"editor{st.session_state['gen']}")
-        st.session_state["edited_bills"] = edited
-        try:
-            audit_df = to_audit(edited)
-            st.session_state["audit_df"] = audit_df
-            if "demand_unit" in audit_df.columns:
-                units = audit_df["demand_unit"].dropna().unique().tolist()
-                if units:
-                    st.info("Demand unit on the bills: " + ", ".join(map(str, units)))
-            st.success(f"{len(audit_df)} month(s) ready. Open the Audit tab.")
-            if audit_df["units"].notna().sum() < 12:
-                st.info(f"Only {int(audit_df['units'].notna().sum())} month(s) of usage were read, so yearly savings are "
-                        "scaled up from them and can be off by 10% or more. Tick the 12-month charts option above and "
-                        "read the bills again for a full year.")
-            st.download_button("Download clean CSV",
-                               audit_df.drop(columns=["source"], errors="ignore").to_csv(index=False),
-                               "bills_clean.csv", "text/csv")
-        except Exception as e:
-            st.error(f"Fix the table first: {e}")
-
-with tab2:
-    audit_df = st.session_state.get("audit_df")
-    if audit_df is None:
-        st.info("Read some bills or upload a CSV in the first tab to start.")
-    else:
-        show_audit(audit_df)
-
-with tab3:
-    render_chat()
-
-with save_slot:
-    st.download_button("Download my entries", pack_entries(st.session_state),
-                       f"my_entries_{date.today():%Y%m%d}.json", "application/json")
+    
