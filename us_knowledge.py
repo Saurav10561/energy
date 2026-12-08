@@ -184,6 +184,7 @@ def excess_billed_demand(recorded, billed, rate):
     rec = np.array([_f(x, 0.0) for x in recorded], dtype=float)
     bil = np.array([_f(x, 0.0) for x in billed], dtype=float)
     extra = np.clip(bil - rec, 0, None)
+    extra = np.where(extra > 0.5, extra, 0.0)          # bills print rounded kW; ignore sub-half-kW noise
     return {"extra_kw": extra, "total_cost": float(extra.sum() * _f(rate, 0.0)), "months": int((extra > 0).sum())}
 
 
