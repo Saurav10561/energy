@@ -564,17 +564,54 @@ SECTIONS = ["Alerts and WhatsApp", "Budget and year-on-year", "Targets", "Portfo
             "Operator checklists", "Energy per unit of product", "Projects tracker"]
 
 
+MONTH_KEYED_TABLES = (("bud_df", "bud_editor"), ("prod_df", "prod_editor"))   # tables typed in per bill month
+
+
+def case_fingerprint(u):
+    """Identifies the set of bills being reviewed (month, units, amount), so state kept from an earlier case is noticed."""
+    cost = u["cost"] if "cost" in u.columns else pd.Series(np.nan, index=u.index)
+    return tuple((str(m), round(float(x), 1), None if pd.isna(c) else round(float(c), 2))
+                 for m, x, c in zip(u["month"], u["units"], cost))
+
+
+def sync_case_state(ss, u, res):
+    """Keeps the tool tables in `ss` (st.session_state or any dict) tied to the bills now loaded.
+    - Tables computed from an earlier set of bills are dropped (they used to stay in the Excel export, which is how a
+      previous case's alerts ended up in energy_tools.xlsx).
+    - Tables typed in per month are re-keyed to the current months, keeping values for months that still exist.
+    - The Alerts table is rebuilt from the current bills every time, whether or not the Alerts tool is open, and
+      removed when there are no alerts."""
+    fp = case_fingerprint(u)
+    if ss.get("suite_fp") != fp:
+        had_case = ss.get("suite_fp") is not None
+        ss["suite_tables"] = {}
+        for key, widget in MONTH_KEYED_TABLES:
+            old = ss.get(key)
+            if old is not None and hasattr(old, "columns") and "month" in old.columns:
+                new = pd.DataFrame({"month": u["month"].values}).merge(old, on="month", how="left")
+                ss[key] = new
+                if had_case and hasattr(ss, "pop"):
+                    ss.pop(widget, None)                   # the editor's edits were relative to the old rows
+        ss["suite_fp"] = fp
+    tables = ss.setdefault("suite_tables", {})
+    al = build_alarms(res)
+    if al:
+        tables["Alerts"] = pd.DataFrame(al).assign(month=str(u["month"].iloc[-1]))
+    else:
+        tables.pop("Alerts", None)
+    return tables, al
+
+
 def render_suite(res):
     import streamlit as st
     u, params = res["usage"].sort_values("month").reset_index(drop=True), res["params"]
     ss = st.session_state
     import markets as MK
     mk = MK.get_market(ss.get("market_name"))
-    tables = ss.setdefault("suite_tables", {})
+    tables, al = sync_case_state(ss, u, res)
     sec = st.selectbox("Open a tool", SECTIONS, key="suite_section")
 
     if sec == SECTIONS[0]:
-        al = build_alarms(res)
         if not al:
             st.success("No alerts from the latest bills.")
         for a in al:
@@ -583,7 +620,6 @@ def render_suite(res):
             num = st.text_input("WhatsApp number with country code (optional)", key="wa_num")
             lines = [f"Energy alerts for {u['month'].iloc[-1]}:"] + [f"- {a['msg']}" for a in al]
             st.link_button("Send these alerts on WhatsApp", whatsapp_link(lines, num))
-            tables["Alerts"] = pd.DataFrame(al)
 
     elif sec == SECTIONS[1]:
         st.caption("Enter the budget you set for each month. Variance is bill amount minus budget.")
