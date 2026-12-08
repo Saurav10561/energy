@@ -161,7 +161,7 @@ def backtest(res, max_tests=6, band_pct=10.0):
         flat = f"{ranking[0][1]:.0f}%"
         note = ("Usage swings with the season (highest month "
                 f"{t['d'].max() / t['d'].min():.1f} times the lowest), so each projected month repeats the same month "
-                "in the bills. With 12 months this method cannot be back-tested (it needs 13 or more), so no grade is "
+                "in the bills. With fewer than 14 months this method cannot be back-tested (it needs 14 or more), so no grade is "
                 f"given. For comparison, repeating the latest month scored {flat} average error on the last "
                 f"{len(d)} months, but it would miss the seasonal swing. Treat the projection as a seasonal planning "
                 "figure and update it when next year's bills arrive.")
