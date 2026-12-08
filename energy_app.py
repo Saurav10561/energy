@@ -15,6 +15,7 @@ import markets as MK
 from us_tools import render_us_tools
 import energy_core as EC
 import auditor_ui
+import report_extras
 try:
     from projection import project_series, backtest, make_projection_chart, METHOD_LABEL
     HAVE_PROJ = True
@@ -901,14 +902,14 @@ def extend(res, df, p):
         if spike > 0.11:
             F.append((CHECK, f"The highest reading ({lg['max']:.1f} kW) is {spike * 100:.0f}% above the 95th "
                              f"percentile ({lg['p95']:.1f} kW), so a short spike sets the peak. Staggering "
-                             "motor starts could lower the billed demand."))
+                             "large equipment starts could lower the billed demand."))
             dr = p.get("demand_rate") or 0
             why_s = f"The peak is {spike * 100:.0f}% above the 95th percentile in {lg['days']:.0f} days of logging."
             if conflict:
-                act("Reduce short demand spikes (stagger motor starts)", why_s, CHECK, "Low",
+                act("Reduce short demand spikes (stagger large loads)", why_s, CHECK, "Low",
                     note="not valued: the logger peak and the bill disagree; reconcile them first")
             elif held:
-                act("Reduce short demand spikes (stagger motor starts)", why_s + " " + held, CHECK, "Low",
+                act("Reduce short demand spikes (stagger large loads)", why_s + " " + held, CHECK, "Low",
                     note="not valued: this spike did not set the billed demand in the month logged")
             elif dr > 0:
                 # value only the months whose recorded demand is near the logged peak: a spike seen in one
@@ -919,13 +920,13 @@ def extend(res, df, p):
                     n_peak = 12
                 n_peak = max(1, n_peak)
                 full = (lg["max"] - lg["p95"]) * dr * n_peak
-                act("Reduce short demand spikes (stagger motor starts)",
+                act("Reduce short demand spikes (stagger large loads)",
                     why_s + f" Valued for the {n_peak} month(s) whose recorded demand is within 10% of the logged peak.",
                     CHECK, "Low", kind="annual", lo=full * 0.5, hi=full,
                     note="only if this spike sets the billed demand; kW and kVA treated as equal; "
                          "overlaps the monthly demand-peak action, counted once in the total")
             else:
-                act("Reduce short demand spikes (stagger motor starts)", why_s,
+                act("Reduce short demand spikes (stagger large loads)", why_s,
                     CHECK, "Low", note="enter the demand charge rate to estimate the saving")
         if lg["days"] < 28:
             F.append((CHECK, f"Logging covered only {lg['days']:.0f} days. Extend it to a full billing cycle "
@@ -1187,6 +1188,9 @@ def build_pdf(res, ctx, summary, params):
     S += [mt]
 
     S += [Paragraph("Executive summary", h2), P(summary)]
+    for w in res.get("assumptions", []):
+        if "lighting inputs imply" in w:
+            S += [P("Check first: " + w)]
     if cov["n_months"] < 12 or conf_label != "High":
         cav = Table([[Paragraph(escape(
             f"Read this first: this review rests on {cov['n_months']} billing month(s). Savings shown are an "
@@ -1389,6 +1393,7 @@ def build_pdf(res, ctx, summary, params):
                 S += [P(note, small)]
         except Exception as e:
             S += [P(f"Projection could not be added: {e}", small)]
+    S += report_extras.sections(res, ctx, params, h2, body, cell)
     S += [Paragraph("Next steps", h2)] + [Paragraph("&bull; " + escape(x), body) for x in steps]
 
     S += [Paragraph("Assumptions", h2)]
@@ -1412,7 +1417,8 @@ def build_pdf(res, ctx, summary, params):
             notes.append(f"Tariff input used: {lab} = {params[k]}.")
     if cov["n_dem"] > cov["n_dem_exact"]:
         notes.append("Some demand values were read from bill charts and are approximate (to the nearest 5 kVA).")
-    if params.get("pf_target") and not K.get("kvar_to_099"):
+    if params.get("pf_target") and not K.get("kvar_to_099") and any(
+            w in a["title"].lower() for a in res["actions"] for w in ("power factor", "capacitor")):
         notes.append(f"Capacitor sizing uses a power factor target of {params['pf_target']}. "
                      + ("Demand is treated as kVA unless the bill says kW." if MK.get_market(params.get("market"))["name"] == MK.INDIA
                         else "Demand is billed on kW, so the size is indicative; confirm it with a power analyzer."))
@@ -1655,6 +1661,25 @@ def show_audit(df):
             ("has_hvac", "Is the space heated or cooled?"), ("has_chargers", "Electric forklift chargers?"),
             ("has_docks", "Loading dock doors?"))}
 
+    with st.expander("Facility details for the report (blank shows as Not provided)"):
+        facility = {"area_sqft": st.number_input("Floor area (sq ft)", min_value=0.0, key="fac_area")}
+        for k, lab in (("description", "Building description"), ("hours", "Operating hours"), ("hvac", "HVAC systems"),
+                       ("lighting", "Lighting systems"), ("observed", "Conditions observed on site")):
+            facility[k] = st.text_input(lab, key="fac_" + k).strip()
+
+    with st.expander("End use, benchmark and photos (optional)"):
+        st.caption("Equipment inventory: enter what was counted on site. Watts is the typical draw of one item.")
+        facility["inventory"] = st.data_editor(
+            pd.DataFrame({c: pd.Series(dtype="object" if c == "end_use" else "float")
+                          for c in ("end_use", "qty", "watts", "hours_per_day", "days_per_year")}),
+            num_rows="dynamic", key="inventory_editor")
+        facility["bench_eui"] = st.number_input("Benchmark for similar buildings (kBtu per sq ft a year)", min_value=0.0)
+        facility["bench_source"] = st.text_input("Where the benchmark comes from").strip()
+        facility["target_eui"] = st.number_input("Agreed target (kBtu per sq ft a year)", min_value=0.0)
+        facility["files"] = [(f.name, f.getvalue()) for f in st.file_uploader(
+            "Site photos and attachments", type=["png", "jpg", "jpeg", "pdf", "csv", "xlsx"],
+            accept_multiple_files=True, key="site_files") or []]
+
     with st.expander("Advanced analysis (optional)"):
         pf_target = st.number_input("Target power factor", min_value=0.80, max_value=1.0, value=0.95, step=0.01)
         tod_shift_pct = st.number_input("Share of evening (zone D) units that could move to daytime (%), India bills with time-of-day zones",
@@ -1723,6 +1748,7 @@ def show_audit(df):
     res = extend(res, df, params)
     res = add_recommendations(res, df, params)
     res["_df"] = df
+    res["_manufacturing"] = MK.is_factory(site_type)
     params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct", "rebate_rate")}}
     for w in res["warnings"]:
         st.warning(w)
@@ -1792,7 +1818,7 @@ def show_audit(df):
                    "company": company.strip(), "contact": contact.strip(),
                    "logo": logo_file.getvalue() if logo_file is not None else None,
                    "proj_on": bool(proj_on and HAVE_PROJ), "proj_months": int(proj_months),
-                   "proj_change": float(proj_change)}
+                   "proj_change": float(proj_change), "facility": facility}
             summary = build_summary(res, ctx)
             if polish:
                 client = gemini_client()
