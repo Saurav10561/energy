@@ -14,6 +14,8 @@ Use:
     m["currency"], m["labels"], m["disclaimer"]
 """
 
+import us_knowledge as USK            # US-only rules; markets stays the single switch between markets
+
 INDIA, US, OTHER = "India", "United States", "Other / international"
 MARKET_NAMES = [INDIA, US, OTHER]
 DEFAULT_MARKET = INDIA
@@ -196,6 +198,9 @@ Solar fields come from net-metering or export-credit sections; use null if the b
 GLOBAL_READER_PROMPT = US_READER_PROMPT.replace("United States commercial or industrial", "commercial or industrial") \
     .replace('"kwh": number,', '"kwh": number, "kvah": number,', 1) \
     .replace("If the bill is not an", "If the bill bills energy on kVAh, put the kVAh in \"kvah\". If the bill is not an", 1)
+
+
+US_READER_PROMPT = US_READER_PROMPT + "\n" + USK.US_READER_RULES      # added AFTER the global prompt is derived
 
 
 def reader_prompt(market, india_prompt):
