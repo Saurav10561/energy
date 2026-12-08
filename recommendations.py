@@ -26,6 +26,7 @@ import requests
 
 import markets as MK
 import us_tools as UST
+import us_knowledge as USK
 
 HIST_PCT = 0.75            # India (MSEDCL): 75% of the highest demand in the preceding 11 months
                            # (US ratchets are utility-specific and come from the preparer; see _peak_us)
@@ -646,6 +647,7 @@ def add_recommendations(res, df, p):
         _peak(res, df, p, add)
     else:
         _peak_us(res, df, p, add)
+        USK.us_actions(res, df, p, add)          # US rules from the DOE/ORNL guide (power factor, ratchet, sales tax)
     _ppd(res, df, p, add)
     _efficiency(res, df, p, tv, unit, add)
     if "grid_support_charge" in df.columns and df["grid_support_charge"].fillna(0).abs().sum() > 0:
