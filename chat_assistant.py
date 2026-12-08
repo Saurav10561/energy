@@ -279,7 +279,7 @@ def make_tools(get_res, market="India"):
                  "units": {"low": x.units_low, "mid": x.units_mid, "high": x.units_high},
                  "bill": {"low": x.bill_low, "mid": x.bill_mid, "high": x.bill_high}} for x in pj.itertuples()]
         return _clean({"unit": r["unit"], "months": rows,
-                       "assumptions": ["Fixed and demand charges held at the latest bill; per-unit charges at the "
+                       "assumptions": ["Fixed charges held at the latest bill (demand: same month last year if seasonal); per-unit charges at the "
                                        "latest rates; a tariff or fuel-adjustment change or a new demand peak "
                                        "would move the figures.",
                                        "Little history means a scenario, not a forecast; more bills narrow the range."]})
