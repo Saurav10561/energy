@@ -92,6 +92,7 @@ MARKETS = {
                        "the incentives and tax treatment available today, before ordering."),
         net_metering_term="net-metering or export-credit rules",
         site_types=["Factory / manufacturing / industrial",
+                    "Cold storage / refrigerated warehouse",
                     "Other (office, retail, warehouse, school, healthcare, etc.)"],
         suite_title="Efficiency, carbon and procurement tools", chat_scope="US businesses",
         has_msedcl=False, india_features=False, benchmark_body="ENERGY STAR Portfolio Manager, CBECS or peer data",
@@ -108,7 +109,8 @@ MARKETS = {
         solar_caution=("Check the utility's net-metering or export rules, roof condition and shading, and the "
                        "incentives available locally, before ordering."),
         net_metering_term="net-metering or export rules",
-        site_types=["Factory / manufacturing / industrial", "Other (office, commercial, etc.)"],
+        site_types=["Factory / manufacturing / industrial", "Cold storage / refrigerated warehouse",
+                    "Other (office, commercial, etc.)"],
         suite_title="Efficiency, carbon and procurement tools", chat_scope="businesses worldwide",
         has_msedcl=False, india_features=False, benchmark_body="a published benchmark or peer data",
         peak_term="peak demand", billing_basis="kWh (kVAh where the tariff uses it)",
@@ -138,6 +140,11 @@ def apply_labels(label_dict, market):
     """Rewrite the app's LABEL dict in place for the market (keeps every key)."""
     label_dict.update(get_market(market)["labels"])
     return label_dict
+
+
+def is_cold_storage(site_type):
+    s = str(site_type or "").lower()
+    return s.startswith("cold") or "refriger" in s
 
 
 def is_factory(site_type):
