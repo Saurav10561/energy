@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from markets import get_market, INDIA, US, OTHER
+import us_knowledge as USK
 
 try:
     from projection import project_one, project_series, backtest, _tables, METHOD_LABEL
@@ -117,6 +118,8 @@ KB = [
                "sets requirements for energy audits."),
          verify="ISO 50001 and ISO 50002 documents; a certification body if certification is wanted"),
 ]
+
+KB.extend(USK.US_KB)          # United-States rules from the DOE/ORNL bill guide (see us_knowledge.py)
 
 
 def _clean(o):
