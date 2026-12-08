@@ -365,7 +365,7 @@ def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_t
                 out.append(dict(level="AMBER", month=m, msg=(
                     f"The line items add to {s_:,.0f} but the bill's total is {tot:,.0f} ({(s_ - tot) / tot:+.1%}). "
                     "A line item was missed, mis-read, or the bill has an adjustment we did not capture.")))
-        if 0 < pf < pf_floor and not (np.isfinite(pfa) and pfa != 0) and not pf_explained:
+        if 0 < pf < pf_floor and not (np.isfinite(pfa) and pfa != 0) and not pf_explained and m not in rmonths:
             out.append(dict(level="INFO", month=m, msg=(
                 f"Power factor was {pf:.2f} and no power-factor adjustment was billed. Check whether your rate has a "
                 "power-factor clause; if it does, a penalty may be coming, and if it does not, low power factor can "
