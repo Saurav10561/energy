@@ -713,7 +713,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             "assumes lighting uses 4% to 6% of units; count the fittings to firm this up" + suffix, None,
             f"Units a year x lighting share x LED saving, each unit worth {_r(v)}.", "")
         made = True
-    if factory and p.get("has_motors") == "Yes" and not has("vfd", "motor", "ie3", "drive"):
+    if factory and p.get("has_motors") == "Yes" and not has("vfd", "motor", "ie3", "drive", "pump", "fan", "blower"):
         lo_u, hi_u = band(MOTOR["share"], MOTOR["saving"])
         add("Fit VFDs and IE3 motors on fans, pumps and blowers",
             f"Fans, pumps and blowers typically use {MOTOR['share'][0]:.0%} to {MOTOR['share'][1]:.0%} of an industrial site's "
