@@ -40,6 +40,8 @@ NO_ZONE_DAY_SHARE = 0.45   # share of units used 06:00-17:00 when the bill has n
 GEN_HAIRCUT = 0.90         # low case: soiling, outages, weekly-off days
 PF_TARGETS = (0.98, 0.99)
 ORDER = {"annual": 0, "oneoff": 1, "none": 2}
+LONG_PAYBACK_MONTHS = 84   # an annual saving that takes longer than this to repay its cost ranks after the quick wins
+OFFHOURS_AVOIDABLE = (0.10, 0.30)   # assumed share of off-hours (night / Sunday) energy that can be switched off
 
 # typical shares for factories; shown to the client as assumptions and replaced by sub-metering
 AIR = dict(share=(0.12, 0.18), leak=0.25, fix=(0.60, 0.80))
@@ -302,7 +304,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         for m in used_m:
             if m in month_kwh:
                 used_m[m] = min(used_m[m], gen_m[m] * _self_use(lg["series"], month_kwh[m], gen_m[m]))
-        res.setdefault("assumptions", []).append(
+        res.setdefault("hints", []).append(
             "Solar self-use was matched to the logger readings using an approximate 06:00 to 18:00 sun curve. "
             "Confirm with hourly PVGIS data.")
     gen_y, used_y = sum(gen_m.values()), sum(used_m.values())
@@ -338,7 +340,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     rebate_txt = ", after the daytime rebate you give up" if (india and has_zones) else ""
     unit_word = "kVAh" if unit == "kVAh" else "kWh"
     lim_why = (f" The size is limited by the {limiter}." if limiter and limiter != "daytime load" else "")
-    why = (f"Your site draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
+    why = (f"Your plant draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
            f"system (about {kwp * SQM_PER_KWP:,.0f} sq m of shadow-free roof at {SQM_PER_KWP:g} sq m per kWp) can feed the site directly instead of "
            f"exporting. At this site it should generate about {gen_y:,.0f} kWh a year, and {fully:.0f}% of that "
            f"replaces grid units. Each unit it replaces saves about {_r(p_lo)} to {_r(p_hi)} on your bill{rebate_txt}. "
@@ -383,6 +385,8 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         note = f"uses {ysrc}; energy used on site only; bill line items were missing, so valued at the energy charge only"
     add(f"Install about {kwp:g} kWp of rooftop solar", why, "Medium", "annual", lo, hi, note, cost, detail,
         mk["solar_caution"])
+    if not india:       # sales tax avoided on solar kWh; the sales-tax exemption action also claims it
+        res["kpi"]["solar_tax"] = (GEN_HAIRCUT * used_y * float(tv["tax"].min()), used_y * float(tv["tax"].max()))
     res["kpi"]["solar_kwp"] = kwp
     res["kpi"]["solar_gen"] = gen_y
     res.setdefault("assumptions", []).append(
@@ -635,7 +639,7 @@ def _peak_us(res, df, p, add):
     which = "power-factor-adjusted (billed) demand" if pf_adj else "recorded demand"
     why = (f"Demand charges bill the highest {unit_d} in the month. Your highest {which} was {peak:,.1f} {unit_d}, "
            f"and every 10 {unit_d} removed from the monthly peak is worth about {per10:,.0f} a year ({rate:g} x 12 x 10). "
-           f"{rtxt}Stagger the starts of the largest loads, stop equipment overlapping at the same hour, and set a "
+           f"{rtxt}Stagger the starts of the largest motors, stop equipment overlapping at the same hour, and set a "
            "demand alarm or controller just under the target. Peaks set in one 15-minute window, so find out what "
            "runs together at that hour first.")
     note = (f"assumes a 10% to 20% cut in {'billed' if pf_adj else 'recorded'} demand in every month; "
@@ -653,6 +657,26 @@ def _peak_us(res, df, p, add):
     res.setdefault("assumptions", []).append(
         f"Peak control: assumes a 10% to 20% cut in {'billed' if pf_adj else 'recorded'} demand in every month; the ratchet and "
         "minimum billing demand are those entered by the preparer or inferred from the bills (check the rate schedule).")
+
+
+def _inventory_kwh(inv, *words):
+    """Yearly kWh for the inventory rows whose end_use contains one of `words`:
+    qty x watts x hours_per_day x days_per_year / 1000 (nameplate x hours, so an upper bound on real load).
+    inv is the facility inventory table (end_use, qty, watts, hours_per_day, days_per_year) or None."""
+    if inv is None or not hasattr(inv, "columns") or not len(inv) or "end_use" not in inv.columns:
+        return 0.0
+    n = lambda c: pd.to_numeric(inv[c], errors="coerce") if c in inv.columns else pd.Series(np.nan, index=inv.index)
+    rows = inv["end_use"].astype(str).str.lower().apply(lambda x: any(w in x for w in words))
+    kwh = (n("qty") * n("watts") * n("hours_per_day") * n("days_per_year") / 1000)[rows].sum()
+    return float(kwh) if pd.notna(kwh) else 0.0
+
+
+def _inv_sentence(inv_kwh, units_year, saving_lo, saving_hi, v, what):
+    """Second figure for an efficiency action, from the preparer's own equipment list."""
+    return (f" Your equipment list gives {inv_kwh:,.0f} kWh a year for {what} ({inv_kwh / units_year:.0%} of units; rated watts "
+            f"x hours, so likely an upper bound). On that basis the saving would be {saving_lo:,.0f} to {saving_hi:,.0f} units "
+            f"a year, worth {saving_lo * v:,.0f} to {saving_hi * v:,.0f}. The figure counted above uses the typical share; "
+            "sub-metering decides which is closer.")
 
 
 # ---------------------------- efficiency measures (assumed shares) ---------------
@@ -687,15 +711,19 @@ def _efficiency(res, df, p, tv, unit, add_):
     def band(share, saving):
         return units_year * share[0] * saving[0], units_year * share[1] * saving[1]
 
+    inv = p.get("inventory")
     made = False
     if factory and p.get("has_compressors") == "Yes" and not has("compress", "air leak"):
         lo_u, hi_u = units_year * AIR["share"][0] * AIR["leak"] * AIR["fix"][0], \
             units_year * AIR["share"][1] * AIR["leak"] * AIR["fix"][1]
+        air_kwh = _inventory_kwh(inv, "compress")
+        air_inv = (_inv_sentence(air_kwh, units_year, air_kwh * AIR["leak"] * AIR["fix"][0], air_kwh * AIR["leak"] * AIR["fix"][1],
+                                 v, "compressed air") if air_kwh > 0 else "")
         add("Find and fix compressed-air leaks",
             f"Compressors typically take {AIR['share'][0]:.0%} to {AIR['share'][1]:.0%} of an industrial site's electricity, and "
             f"about {AIR['leak']:.0%} of the air leaks out of pipes and fittings. A one-day ultrasonic leak survey and "
             f"repairs could save {lo_u:,.0f} to {hi_u:,.0f} units a year. Also lower the pressure setting if the "
-            "machines allow it: each 1 bar saves about 6% of compressor power.",
+            "machines allow it: each 1 bar saves about 6% of compressor power." + air_inv,
             "Low", "annual", lo_u * v, hi_u * v,
             "assumes compressors use 12% to 18% of units; confirm with sub-metering" + suffix, None,
             f"Units a year ({units_year:,.0f}) x compressor share x {AIR['leak']:.0%} leakage x {AIR['fix'][0]:.0%} to "
@@ -713,13 +741,16 @@ def _efficiency(res, df, p, tv, unit, add_):
             "assumes lighting uses 4% to 6% of units; count the fittings to firm this up" + suffix, None,
             f"Units a year x lighting share x LED saving, each unit worth {_r(v)}.", "")
         made = True
-    if factory and p.get("has_motors") == "Yes" and not has("vfd", "motor", "ie3", "drive", "pump", "fan", "blower"):
+    if factory and p.get("has_motors") == "Yes" and not has("vfd", "motor", "ie3", "drive"):
         lo_u, hi_u = band(MOTOR["share"], MOTOR["saving"])
+        mot_kwh = _inventory_kwh(inv, "motor", "pump", "fan", "blower")
+        mot_inv = (_inv_sentence(mot_kwh, units_year, mot_kwh * MOTOR["saving"][0], mot_kwh * MOTOR["saving"][1], v,
+                                 "motors and pumps") if mot_kwh > 0 else "")
         add("Fit VFDs and IE3 motors on fans, pumps and blowers",
             f"Fans, pumps and blowers typically use {MOTOR['share'][0]:.0%} to {MOTOR['share'][1]:.0%} of an industrial site's "
             f"electricity, and a variable-frequency drive or a high-efficiency motor saves {MOTOR['saving'][0]:.0%} to "
             f"{MOTOR['saving'][1]:.0%} on loads that do not run at full speed all day. That is {lo_u:,.0f} to "
-            f"{hi_u:,.0f} units a year. Begin with motors above 15 kW that run throttled or on-off.",
+            f"{hi_u:,.0f} units a year. Begin with motors above 15 kW that run throttled or on-off." + mot_inv,
             "Medium", "annual", lo_u * v, hi_u * v,
             "assumes these loads use 15% to 25% of units; confirm with sub-metering" + suffix, None,
             f"Units a year x load share x drive saving, each unit worth {_r(v)}.", "")
@@ -743,6 +774,46 @@ def _efficiency(res, df, p, tv, unit, add_):
             + ". Sub-metering replaces these shares with measured values.")
 
 
+# ------------------------- off-hours (night / weekend) load from the logger -------------------------
+def _offhours(res, df, p, tv, unit, add):
+    """Quantifies the load that runs outside operating hours, using the logger. Replaces the generic
+    'review always-on loads' action, which has no number."""
+    lg = (res.get("kpi") or {}).get("logger") or {}
+    off = lg.get("off")
+    if not off or tv.empty:
+        return
+    units_year = float(res.get("annual_units") or 0)
+    if units_year <= 0:
+        return
+    v = float(tv["v_avg"].mean())
+    kwh = min(off["off_kwh_year"], 0.95 * units_year)
+    share = kwh / units_year
+    lo_f, hi_f = OFFHOURS_AVOIDABLE
+    total_val = kwh * v
+    why = (f"The logger shows the load falling only to about {off['off_kw']:.0f} kW {off['off_desc']}, against "
+           f"{off['on_kw']:.0f} kW in operating hours. Over a year those off hours use about {kwh:,.0f} kWh, "
+           f"{share:.0%} of the {units_year:,.0f} {unit} a year in the bills, worth about {total_val:,.0f} at "
+           f"{_r(v)} per unit. Walk the plant at night and on the off day with the logger trace and switch off or "
+           "idle compressors, fans, pumps, lighting, HVAC and standby equipment that do not need to run. "
+           "This overlaps the compressed-air and HVAC actions.")
+    detail = (f"Off-hours kW is the mean of the logger readings in the weekly hours whose mean load is below the midpoint "
+              f"({off['off_threshold']:.0f} kW) between the low and high load levels; {off['off_hours_week']} such hours a "
+              f"week x {off['off_kw']:.1f} kW x {WEEKS_PER_YEAR:.1f} weeks = {off['off_kwh_year']:,.0f} kWh a year, from "
+              f"{lg.get('days', 0):.0f} days of logging. Each unit is valued at {_r(v)}, the all-in price of an "
+              f"average-hour unit on the bills. Only {lo_f:.0%} to {hi_f:.0%} of it is counted as saving, an assumption "
+              "to be replaced by what the night walk-through finds is really needed.")
+    add("Cut off-hours load (night and non-operating days)", why, "Low", "annual", total_val * lo_f, total_val * hi_f,
+        f"assumes {lo_f:.0%} to {hi_f:.0%} of the {kwh:,.0f} kWh a year used outside operating hours can be switched off; "
+        "confirm with a night walk-through", None, detail, "", basis="assumed")
+    res["actions"][:] = [a for a in res["actions"] if a["title"] != "Review always-on loads"]
+    res["kpi"]["offhours_kwh"] = float(kwh)
+    res["kpi"]["offhours_share"] = float(share)
+    res["findings"].append(("Needs verification",
+                            f"Off-hours load: about {off['off_kw']:.0f} kW {off['off_desc']}, against {off['on_kw']:.0f} kW in "
+                            f"operating hours. That is about {kwh:,.0f} kWh a year, {share:.0%} of use, worth about "
+                            f"{total_val:,.0f} a year at {_r(v)} per {unit}. Check what runs when the plant is closed."))
+
+
 # ----------------------------------- entry point -----------------------------------
 def _check_lighting(res, p):
     m, annual = p.get("measures"), float(res.get("annual_units") or 0)
@@ -758,6 +829,34 @@ def _check_lighting(res, p):
                "watts and hours before relying on the lighting or solar savings.")
         res["warnings"].append(msg)
         res["assumptions"].append(msg)
+
+
+WEEKS_PER_YEAR = 365.25 / 7
+
+
+def payback_months(a):
+    cost, hi = a.get("cost"), a.get("hi")
+    return cost / hi * 12 if cost and cost > 0 and hi and hi > 0 else None
+
+
+def rank_tier(a):
+    """0 = quick win (no or modest cost, saving does not hinge on eligibility), 1 = conditional (the low case is zero
+    or it depends on eligibility), 2 = long-payback capital (solar and anything slower than LONG_PAYBACK_MONTHS)."""
+    t, note = a["title"].lower(), (a.get("note") or "").lower()
+    pb = payback_months(a)
+    if t.startswith("install about") or "rooftop solar" in t or (pb is not None and pb > LONG_PAYBACK_MONTHS):
+        return 2
+    if t.startswith("claim the state") or "only if" in note or not (a.get("lo") or 0) > 0:
+        return 1
+    return 0
+
+
+def rank_key(a):
+    """Annual savings first, quick wins before conditional items before long-payback capital; within a tier the
+    bigger saving first. One-off and unquantified actions keep their place after the annual ones."""
+    if a["kind"] != "annual" or not a.get("hi"):
+        return (ORDER[a["kind"]], 0, 0.0)
+    return (0, rank_tier(a), -(a["hi"] or 0))
 
 
 def add_recommendations(res, df, p):
@@ -803,6 +902,7 @@ def add_recommendations(res, df, p):
         USK.us_actions(res, df, p, add)          # US rules from the DOE/ORNL guide (power factor, ratchet, sales tax)
     _ppd(res, df, p, add)
     _efficiency(res, df, p, tv, unit, add)
+    _offhours(res, df, p, tv, unit, add)
     for key, title, why in (
             ("has_hvac", "Review HVAC schedules and setpoints", "Check run hours, setpoints and unit condition against occupancy."),
             ("has_chargers", "Move forklift charging away from the peak", "Log when chargers run and compare with the peak time."),
@@ -818,5 +918,5 @@ def add_recommendations(res, df, p):
         else:
             res["assumptions"].append(f"The {lab} on the bill are not included in the value of a saved unit, because "
                                       "the bill does not say what they are charged on.")
-    A.sort(key=lambda a: (ORDER[a["kind"]], -(a["hi"] or 0)))
+    A.sort(key=rank_key)
     return res
