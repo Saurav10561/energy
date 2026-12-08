@@ -352,6 +352,39 @@ def analyze(df, p, temp_fn=None):
                                  f"{r['month']} ({rt(r['prev'])} to {rt(r['rate'])}), about {extra:,.0f} "
                                  "more than at the previous month's rate. This may be a fuel adjustment "
                                  "or tariff change, not necessarily an error. Check what changed on that bill."))
+        # a step in the printed energy rate that is too small to trip the 8% cost-per-unit test above (for example
+        # 0.072 to 0.077 is +7%, and demand and fixed charges dilute it further) is still a tariff change: name it,
+        # price it, and keep the months at the new rate out of the "unusual month" test below.
+        stepped = set()
+        if "energy_rate" in up.columns and up["energy_rate"].notna().sum() >= 3:
+            er = up[["month", "energy_rate"]].dropna().reset_index(drop=True)
+            er_chg = er["energy_rate"] / er["energy_rate"].shift(1) - 1
+            for j in er.index[er_chg.abs() > 0.01]:
+                m0, old_r, new_r = er.loc[j, "month"], float(er.loc[j - 1, "energy_rate"]), float(er.loc[j, "energy_rate"])
+                if old_r <= 0:
+                    continue
+                at_new = [m0]
+                for k_ in range(j + 1, len(er)):
+                    if abs(er.loc[k_, "energy_rate"] / new_r - 1) <= 0.01:
+                        at_new.append(er.loc[k_, "month"])
+                    else:
+                        break
+                stepped.update(at_new)
+                if m0 in explained:
+                    continue                                   # already named by the cost-per-unit test above
+                yearly = (new_r - old_r) * ann_units
+                basis = ("the latest 12 months of use" if ann_n == 12 else
+                         f"yearly use scaled up from {ann_n} month(s)")
+                row_ = up[up["month"] == m0].iloc[0]
+                cpu_rise = (row_["rate"] / row_["prev"] - 1) * 100 if pd.notna(row_["prev"]) and row_["prev"] > 0 else np.nan
+                cpu_txt = (f" Cost per {unit} rose {cpu_rise:.1f}% that month for this reason, not because of a billing error."
+                           if np.isfinite(cpu_rise) else "")
+                F.append((OK, f"Tariff change: the energy rate printed on the bills went from {old_r:g} to {new_r:g} per "
+                              f"{unit} in {m0} ({(new_r / old_r - 1) * 100:+.1f}%) and has stayed there for "
+                              f"{len(at_new)} bill(s). At {basis} that is about {yearly:,.0f} a year more on the energy "
+                              f"charge alone, before sales tax.{cpu_txt}"))
+                K.setdefault("rate_steps", []).append({"month": m0, "old": old_r, "new": new_r, "yearly": float(yearly),
+                                                         "bills_at_new": len(at_new)})
         big = up[(up["rate"] > 1.08 * up["prev"]) & ~up["month"].isin(explained)]
         if len(big):
             extra_all = ((big["rate"] - big["prev"]) * big["units"])
@@ -364,7 +397,7 @@ def analyze(df, p, temp_fn=None):
             z = mod_z(up["rate"])
             med = up["rate"].median()
             for i in up.index[z.abs() > 3.5]:
-                if up.loc[i, "month"] not in jumped:
+                if up.loc[i, "month"] not in jumped and up.loc[i, "month"] not in stepped:
                     F.append((CHECK, f"Cost per {unit} in {up.loc[i, 'month']} ({rt(up.loc[i, 'rate'])}) "
                                      f"is unusual compared with this client's other months (median {rt(med)})."))
 
@@ -647,6 +680,66 @@ MEASURE_COLS = ["measure", "qty", "existing_watts", "new_watts", "hours_per_day"
                 "cost_per_unit"]
 
 
+OFF_SPLIT_MIN_RATIO = 1.3     # 90th / 10th percentile of kW must differ this much to call the load two-level
+WEEKS_PER_YEAR = 365.25 / 7
+DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def _hour_ranges(hours):
+    """[22, 23, 0, 1, 2, 3, 4, 5] -> '22:00 to 06:00' (wraps past midnight)."""
+    hs = sorted(set(int(h) for h in hours))
+    if not hs:
+        return ""
+    if len(hs) == 24:
+        return "all day"
+    runs, cur = [], [hs[0]]
+    for h in hs[1:]:
+        if h == cur[-1] + 1:
+            cur.append(h)
+        else:
+            runs.append(cur)
+            cur = [h]
+    runs.append(cur)
+    if len(runs) > 1 and runs[0][0] == 0 and runs[-1][-1] == 23:      # join the run that wraps midnight
+        runs[0] = runs.pop()[:] + runs[0]
+    return ", ".join(f"{r[0]:02d}:00 to {(r[-1] + 1) % 24:02d}:00" for r in runs)
+
+
+def off_hours_profile(x):
+    """Splits the logger into operating and off hours WITHOUT using a typed schedule: each (weekday, hour) cell of the
+    week is 'off' when its mean kW is below the midpoint between the low and high load levels. Needs 7+ days so every
+    cell is seen. Returns None when the load is not clearly two-level."""
+    if x is None or len(x) < 24 * 4 * 7 or (x["t"].iloc[-1] - x["t"].iloc[0]).total_seconds() < 7 * 86400 - 3600:
+        return None
+    lo, hi = float(x["kw"].quantile(0.10)), float(x["kw"].quantile(0.90))
+    if not (lo > 0 and hi / lo >= OFF_SPLIT_MIN_RATIO):
+        return None
+    thr = (lo + hi) / 2
+    w = x.assign(dow=x["t"].dt.dayofweek, hr=x["t"].dt.hour)
+    cell = w.groupby(["dow", "hr"])["kw"].mean()
+    if len(cell) < 7 * 24:
+        return None
+    off_cells = cell < thr
+    if off_cells.all() or not off_cells.any():
+        return None
+    w["off"] = [bool(off_cells.get((d, h), False)) for d, h in zip(w["dow"], w["hr"])]
+    off_kw, on_kw = float(w.loc[w["off"], "kw"].mean()), float(w.loc[~w["off"], "kw"].mean())
+    off_hours_week = int(off_cells.sum())
+    m = off_cells.unstack(fill_value=False)
+    full_off = [DAY_NAMES[d] for d in m.index if m.loc[d].all()]
+    part = [d for d in m.index if not m.loc[d].all()]
+    night_h = [h for h in range(24) if part and all(m.loc[d, h] for d in part)]
+    bits = []
+    if night_h:
+        bits.append(f"{_hour_ranges(night_h)} on operating days")
+    if full_off:
+        bits.append("all day " + " and ".join(full_off))
+    return {"off_kw": off_kw, "on_kw": on_kw, "off_hours_week": off_hours_week,
+            "off_kwh_year": off_kw * off_hours_week * WEEKS_PER_YEAR,
+            "off_desc": " and ".join(bits) if bits else "outside the operating hours", "off_threshold": thr}
+
+
+
 def parse_logger(raw, dayfirst=False):
     d = raw.copy()
     d.columns = [str(c).strip() for c in d.columns]
@@ -669,6 +762,7 @@ def parse_logger(raw, dayfirst=False):
             "max": mx, "avg": avg, "p95": x["kw"].quantile(0.95),
             "peak_time": x.loc[x["kw"].idxmax(), "t"], "lf": avg / mx * 100 if mx > 0 else np.nan,
             "night": night.mean() if len(night) else np.nan,
+            "off": off_hours_profile(x),
             "hourly": x.groupby(x["t"].dt.hour)["kw"].mean(),
             "months": sorted(x["t"].dt.strftime("%Y-%m").unique()),
             "series": x[["t", "kw"]],
@@ -679,7 +773,8 @@ def parse_logger(raw, dayfirst=False):
 def action_family(a):
     """Actions that save the same dollars share a family and are counted once in the headline total."""
     t = a["title"].lower()
-    if any(k in t for k in ("demand peak", "demand spike", "spikes that set", "ratchet", "contract demand", "cap the demand")):
+    if any(k in t for k in ("demand peak", "demand spike", "spikes that set", "ratchet", "contract demand", "cap the demand",
+                            "correct power factor")):      # US: the PF penalty sits inside billed demand, so it overlaps peak cuts
         return "demand"
     if t.startswith("install about") or "rooftop solar" in t:
         return "solar"
@@ -699,20 +794,50 @@ def action_basis(a):
     return "bill"
 
 
-def savings_totals(A):
-    """{basis: [low, high]} of yearly savings. Overlapping demand actions and solar variants count once (the largest)."""
+def _has_tax_exemption(A):
+    return any(a_["title"].lower().startswith("claim the state") and a_["kind"] == "annual" and a_["hi"] for a_ in A)
+
+
+def savings_totals(A, exclude=None, solar_tax=None):
+    """{basis: [low, high]} of yearly savings. Overlapping demand actions (peak cuts, ratchet, power-factor correction)
+    and solar variants count once (the largest). When the sales-tax exemption action is present, the sales tax that the
+    solar action also avoids (solar_tax = (low, high), from res["kpi"]["solar_tax"]) is counted once, under the
+    exemption. `exclude(action)` leaves actions out, for sub-totals."""
     tot = {k: [0.0, 0.0] for k in ("bill", "entered", "assumed", "conditional")}
     fam = {}
     for a in A:
-        if a["kind"] == "annual" and a["hi"]:
+        if a["kind"] == "annual" and a["hi"] and not (exclude and exclude(a)):
             fam.setdefault(action_family(a), []).append(a)
+    tax_overlap = solar_tax if (solar_tax and _has_tax_exemption(A)) else None
     for f, lst in fam.items():
         pick = [max(lst, key=lambda a: a["hi"])] if f in ("demand", "solar") else lst
         for a in pick:
             k = action_basis(a)
-            tot[k][0] += a["lo"] or 0
-            tot[k][1] += a["hi"]
+            lo_, hi_ = a["lo"] or 0, a["hi"]
+            if f == "solar" and tax_overlap:
+                lo_, hi_ = max(lo_ - tax_overlap[0], 0.0), max(hi_ - tax_overlap[1], 0.0)
+            tot[k][0] += lo_
+            tot[k][1] += hi_
     return tot
+
+
+def quick_win_totals(A, solar_tax=None):
+    """Yearly saving without solar and without the conditional sales-tax exemption: what can be acted on first."""
+    skip = lambda a: action_family(a) == "solar" or a["title"].lower().startswith("claim the state")
+    tot = savings_totals(A, exclude=skip)
+    return sum(v[0] for v in tot.values()), sum(v[1] for v in tot.values())
+
+
+def solar_share_of_total(A, solar_tax=None):
+    """(solar low, solar high) as counted in the headline, for stating how much of it rests on solar."""
+    solar = [a_ for a_ in A if a_["kind"] == "annual" and a_["hi"] and action_family(a_) == "solar"]
+    if not solar:
+        return None
+    a_ = max(solar, key=lambda x: x["hi"])
+    lo_, hi_ = a_["lo"] or 0, a_["hi"]
+    if solar_tax and _has_tax_exemption(A):
+        lo_, hi_ = max(lo_ - solar_tax[0], 0.0), max(hi_ - solar_tax[1], 0.0)
+    return lo_, hi_
 
 
 def confidence(cov, res=None):
@@ -721,7 +846,7 @@ def confidence(cov, res=None):
     pts += (2 if cov["n_items"] >= 0.8 * max(cov["n_priced"], 1) else 1 if cov["n_items"] >= 1 else 0)
     label = "High" if pts >= 5 else "Medium" if pts >= 3 else "Low"
     if res is not None and label == "High":
-        tot = savings_totals(res["actions"])
+        tot = savings_totals(res["actions"], solar_tax=res["kpi"].get("solar_tax"))
         all_hi = sum(v[1] for v in tot.values())
         soft = tot["assumed"][1] + tot["conditional"][1]
         if (all_hi > 0 and soft / all_hi > 0.5) or res["kpi"].get("data_conflict"):
@@ -742,7 +867,7 @@ def confidence_reason(res):
     n_ass = len([a for a in A if a.get("basis") == "assumed"])
     if n_ass:
         bits.append(f"{n_ass} action(s) rest on assumed inputs, not measurements")
-    tot = savings_totals(A)
+    tot = savings_totals(A, solar_tax=K.get("solar_tax"))
     all_hi = sum(v[1] for v in tot.values())
     soft = tot["assumed"][1] + tot["conditional"][1]
     if all_hi > 0 and soft / all_hi > 0.5:
@@ -784,10 +909,7 @@ def extend(res, df, p):
     # capacitor bank sizing
     d = df[df["power_factor"].notna() & df["max_demand_kva"].notna()].tail(6)   # recent months only
     if len(d):
-        q_ = d["power_factor"].where(d["power_factor"] <= 1.5, d["power_factor"] / 100).clip(0.01, 1)
-        need = d["max_demand_kva"] * np.tan(np.arccos(q_))
-        need -= d["max_demand_kva"] * np.tan(np.arccos(p.get("pf_target") or 0.95))
-        r = d.loc[need.idxmax()]
+        r = d.loc[d["power_factor"].idxmin()]
         pf = r["power_factor"] / 100 if r["power_factor"] > 1.5 else r["power_factor"]
         target = p.get("pf_target") or 0.95
         _req = float(p.get("pf_required") or 0)
@@ -813,12 +935,7 @@ def extend(res, df, p):
         F.append((OK, f"Daily use ranged from {daily.min():.0f} {unit}/day ({u.loc[lo_i, 'month']}) to "
                       f"{daily.max():.0f} {unit}/day ({u.loc[hi_i, 'month']}). The lowest month is "
                       f"{daily.min() / avg * 100:.0f}% of the average daily use."))
-        if "energy_charge" in df.columns and "kwh" in df.columns:
-            er = (df["energy_charge"] / df["kwh"]).replace([np.inf, -np.inf], np.nan).dropna()
-            if len(er) >= 4 and er.iloc[:3].median() > 0 and abs(er.iloc[-1] / er.iloc[:3].median() - 1) > 0.03:
-                F.append((OK, f"The energy charge per kWh moved from {er.iloc[:3].median():.4f} (early months) to "
-                              f"{er.iloc[-1]:.4f} (latest bill), which changes the cost per unit."))
-        if daily.min() / avg > 0.85 and daily.max() / daily.min() < 1.2:
+        if daily.min() / avg > 0.85:
             F.append((CHECK, "Usage barely changes through the year, so most consumption looks always-on. "
                              "Check equipment that runs 24 hours (cooling, pumps, standby loads)."))
             act("Review always-on loads", "Daily use stays close to the average in every month.", CHECK,
@@ -884,7 +1001,7 @@ def extend(res, df, p):
         if lg.get("dropped"):
             F.append((CHECK, f"{lg['dropped']:,} of {lg['n_file']:,} logger rows could not be read (date or kW value) and "
                              "were left out, so the logger figures cover only part of the file. Check the file's date format."))
-        if pd.notna(lg["night"]) and lg["avg"] > 0 and lg["night"] > 0.5 * lg["avg"]:
+        if pd.notna(lg["night"]) and lg["avg"] > 0 and lg["night"] > 0.45 * lg["avg"] and not lg.get("off"):
             F.append((CHECK, f"Night-time load (00:00 to 05:59) averaged {lg['night']:.1f} kW, "
                              f"{lg['night'] / lg['avg'] * 100:.0f}% of the average. Check what runs overnight."))
         spike = (lg["max"] / lg["p95"] - 1) if lg["p95"] > 0 else 0
@@ -995,6 +1112,10 @@ def payback_text(a, cost):
     return f"{fast:.0f} months"
 
 
+def part_rng(a, b, cur):
+    return f"{cur} {b:,.0f}" if abs(b - a) < 1 else f"{cur} {a:,.0f} to {b:,.0f}"
+
+
 def build_summary(res, ctx):
     t, cov, A, cur, unit = res["totals"], res["coverage"], res["actions"], ctx["currency"], res["unit"]
     cb = res["kpi"].get("cost_basis")
@@ -1014,9 +1135,13 @@ def build_summary(res, ctx):
         s += (f" The largest cost component is {_lc(LABEL[top['item']])}, "
               f"{top['amount'] / bd[bd['amount'] > 0]['amount'].sum() * 100:.0f}% of the itemised charges "
               f"(based on {cov['n_items']} itemised bill(s)).")
+    for st_ in res["kpi"].get("rate_steps", [])[-1:]:
+        s += (f" The energy rate rose from {st_['old']:g} to {st_['new']:g} per {unit} in {st_['month']}, "
+              f"about {cur} {st_['yearly']:,.0f} a year more at current use.")
     ann = [a for a in A if a["kind"] == "annual" and a["hi"]]
     if ann:
-        tot = savings_totals(A)
+        stax = res["kpi"].get("solar_tax")
+        tot = savings_totals(A, solar_tax=stax)
         lo, hi = sum(v[0] for v in tot.values()), sum(v[1] for v in tot.values())
         rng = f"{cur} {hi:,.0f}" if abs(hi - lo) < 1 else f"{cur} {lo:,.0f} to {hi:,.0f}"
         s += (f" {len(A)} action(s) are recommended. Indicative annual savings scenario, not verified savings: "
@@ -1038,6 +1163,12 @@ def build_summary(res, ctx):
                         "rooftop solar or a sales-tax exemption) and needs checking")
         if bits:
             s += " Of that, " + "; ".join(bits) + "."
+        qlo, qhi = quick_win_totals(A)
+        sol = solar_share_of_total(A, stax)
+        if sol and hi > 0 and qhi > 0:
+            s += (f" Solar is {sol[1] / hi * 100:.0f}% of that headline at its high case and has a long payback; the actions "
+                  f"to start with (everything except solar and the sales-tax exemption) are worth {part_rng(qlo, qhi, cur)} "
+                  "per year.")
     elif A:
         s += (f" {len(A)} action(s) are recommended, but a saving could not be quantified with the "
               "data supplied.")
@@ -1252,11 +1383,8 @@ def build_pdf(res, ctx, summary, params):
           P("This is a desk-based review of the electricity bills supplied, not a certified energy audit. "
             "It follows the usual audit sequence: (1) data collection from the bills, (2) analysis of usage, "
             "cost, demand and power factor, (3) recommendations with estimated savings and payback. "
-            + ("On-site measurements are limited to the logger file supplied." if params.get("logger") else
-               "No on-site measurements were taken.")
-            + (" Site conditions are as stated by the preparer and were not independently verified. This is not "
-               "a certified Level 1, 2 or 3 audit." if (ctx.get("facility") or {}).get("observed") else
-               (" " + MK.get_market(params.get("market"))["scope_note"])
+            "No on-site measurements were taken."
+            + ((" " + MK.get_market(params.get("market"))["scope_note"])
                if MK.get_market(params.get("market"))["scope_note"] else ""))]
     dc = [[Paragraph(h, cellb) for h in ("Data collected", "Coverage")],
           [P("Months with usage data", cell), P(cov["n_months"], cell)],
@@ -1307,7 +1435,7 @@ def build_pdf(res, ctx, summary, params):
             S += [Paragraph(title, ParagraphStyle("h3", parent=body, fontName="Helvetica-Bold", spaceBefore=4))]
             S += [Paragraph("&bull; " + escape(x), body) for x in items]
 
-    rec_head = Paragraph("Recommendations (ranked by estimated saving)", h2)
+    rec_head = Paragraph("Recommendations (quick wins first)", h2)
     if A:
         rows = [[Paragraph(h, cellb) for h in ("#", "Action", "Why", "Estimated saving", "Cost", "Payback",
                                                 "Effort", "Evidence")]]
@@ -1317,8 +1445,12 @@ def build_pdf(res, ctx, summary, params):
                          P(f"{cur} {c:,.0f}" if c > 0 else "Not assessed", cell),
                          P(payback_text(a, c) if c > 0 else "Not assessed", cell),
                          P(a["effort"], cell), P(evidence_label(a), cell)])
-        S += [KeepTogether([rec_head, table(rows, [0.8 * cm, 2.6 * cm, 3.4 * cm, 2.8 * cm, 1.9 * cm, 1.9 * cm, 1.6 * cm, 2.0 * cm], tight=True)])]
-        S += [P("Cost is the implementation estimate entered by the preparer. 'Not assessed' means an "
+        S += [KeepTogether([rec_head, table(rows, [0.8 * cm, 2.6 * cm, 3.0 * cm, 2.8 * cm, 1.9 * cm, 1.9 * cm, 1.6 * cm, 2.4 * cm], tight=True)])]
+        S += [P("Order: quick wins first (little or no capital, saving not dependent on eligibility), then conditional "
+                "items (the low case is zero or depends on eligibility), then capital items that take longer than "
+                "7 years to repay. Within each group the larger estimated saving comes first. One-off and unquantified "
+                "actions follow.", small),
+              P("Cost is the implementation estimate entered by the preparer. 'Not assessed' means an "
                 "implementation quotation is required. Payback is shown only where a cost and a defined annual "
                 "saving exist.", small),
               P("Evidence: Bill-confirmed = read from a bill or calculated from clearly identified bill fields. "
@@ -1372,7 +1504,7 @@ def build_pdf(res, ctx, summary, params):
             for r_ in t2.itertuples(index=False):
                 rows_.append([P(f"{v:,.2f}" if isinstance(v, float) else str(v), cell) for v in r_])
             blk += [Spacer(1, 3), table(rows_, [17 * cm / ncol] * ncol)]
-        S += blk
+        S += [KeepTogether(blk[:2])] + blk[2:]          # a heading never ends a page on its own
     if ctx.get("proj_on"):
         try:
             pj = project_series(res, ctx["proj_months"], ctx["proj_change"])
@@ -1747,6 +1879,7 @@ def show_audit(df):
               "solar_cost": solar_cost, "measures": measures, "logger": logger,
               "tod_shift_pct": tod_shift_pct, "roof_sqm": roof_sqm, "site_type": site_type,
               "market": MKT["name"], "demand_unit": MKT["demand_unit"], "area_unit": MKT["area_unit"],
+              "inventory": facility["inventory"],
               "ratchet_pct": 0.0 if MKT["india_features"] else ratchet_pct,
               "min_bill_kw": 0.0 if MKT["india_features"] else min_bill_kw,
               "pf_required": 0.0 if MKT["india_features"] else pf_required}
