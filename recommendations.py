@@ -208,6 +208,25 @@ def _existing_solar(res, p, lat, lon, tv, add):
             f"Expected = installed kW x {Y[m - 1]:.0f} kWh per kW for that month from {ysrc}.", "")
 
 
+def _load_left(m, annual):
+    """Fraction of yearly units still used after the entered equipment measures."""
+    if m is None or not len(m) or annual <= 0:
+        return 1.0
+    n = lambda c: pd.to_numeric(m[c], errors="coerce")
+    saved = (n("qty") * (n("existing_watts") - n("new_watts")) * n("hours_per_day") * n("days_per_year")).sum() / 1000
+    return float(min(1.0, max(0.0, 1 - saved / annual)))
+
+
+def _self_use(series, month_kwh, gen_kwh):
+    """Share of solar output used on site: logger load scaled to the month, against a half-sine sun curve."""
+    t, load = series["t"], series["kw"].to_numpy(dtype=float)
+    load = load * (month_kwh / (30.4 * 24)) / load.mean()
+    hour = (t.dt.hour + t.dt.minute / 60).to_numpy()
+    sun = np.where((hour >= 6) & (hour <= 18), np.sin(np.pi * (hour - 6) / 12), 0.0)
+    pv = sun * (gen_kwh / (30.4 * 24)) / sun.mean()
+    return float(np.minimum(load, pv).sum() / pv.sum())
+
+
 def _solar(res, df, p, tv, unit, spend_year, add):
     lat, lon = p.get("lat") or 0, p.get("lon") or 0
     user_kwp = float(p.get("solar_kwp") or 0)
@@ -243,6 +262,12 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         day_units = zc + DAY_B_SHARE * (zb if pd.notna(zb) else 0) if pd.notna(zc) else r["units"] * day_share
         pf = _pf_row(r) if unit == "kVAh" else 1.0
         day_kwh[int(str(r["month"])[5:7])] = day_units * pf
+    keep = _load_left(p.get("measures"), float(res.get("annual_units") or u["units"].mean() * 12))
+    day_kwh = {m: v * keep for m, v in day_kwh.items()}
+    if keep < 1:
+        res.setdefault("assumptions", []).append(
+            f"Solar is sized after the entered equipment measures, which cut yearly use by {1 - keep:.0%}. "
+            "The cut is assumed to follow the site's load shape.")
     avg_day = float(np.mean(list(day_kwh.values())))
     has_zones = u["tod_c_units"].notna().any()
 
@@ -272,6 +297,14 @@ def _solar(res, df, p, tv, unit, spend_year, add):
 
     gen_m = {m: kwp * Y[m - 1] for m in range(1, 13)}
     used_m = {m: min(gen_m[m], day_kwh.get(m, avg_day)) for m in range(1, 13)}
+    if lg and lg.get("series") is not None and lg.get("days", 0) >= 7:
+        month_kwh = {int(str(r["month"])[5:7]): float(r["units"]) * keep for _, r in u.iterrows()}
+        for m in used_m:
+            if m in month_kwh:
+                used_m[m] = min(used_m[m], gen_m[m] * _self_use(lg["series"], month_kwh[m], gen_m[m]))
+        res.setdefault("hints", []).append(
+            "Solar self-use was matched to the logger readings using an approximate 06:00 to 18:00 sun curve. "
+            "Confirm with hourly PVGIS data.")
     gen_y, used_y = sum(gen_m.values()), sum(used_m.values())
     s_avg = used_y / 12
 
@@ -655,7 +688,7 @@ def _efficiency(res, df, p, tv, unit, add_):
         return units_year * share[0] * saving[0], units_year * share[1] * saving[1]
 
     made = False
-    if factory and not has("compress", "air leak"):
+    if factory and p.get("has_compressors") == "Yes" and not has("compress", "air leak"):
         lo_u, hi_u = units_year * AIR["share"][0] * AIR["leak"] * AIR["fix"][0], \
             units_year * AIR["share"][1] * AIR["leak"] * AIR["fix"][1]
         add("Find and fix compressed-air leaks",
@@ -680,7 +713,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             "assumes lighting uses 4% to 6% of units; count the fittings to firm this up" + suffix, None,
             f"Units a year x lighting share x LED saving, each unit worth {_r(v)}.", "")
         made = True
-    if factory and not has("vfd", "motor", "ie3", "drive"):
+    if factory and p.get("has_motors") == "Yes" and not has("vfd", "motor", "ie3", "drive"):
         lo_u, hi_u = band(MOTOR["share"], MOTOR["saving"])
         add("Fit VFDs and IE3 motors on fans, pumps and blowers",
             f"Fans, pumps and blowers typically use {MOTOR['share'][0]:.0%} to {MOTOR['share'][1]:.0%} of an industrial site's "
@@ -711,6 +744,22 @@ def _efficiency(res, df, p, tv, unit, add_):
 
 
 # ----------------------------------- entry point -----------------------------------
+def _check_lighting(res, p):
+    m, annual = p.get("measures"), float(res.get("annual_units") or 0)
+    if m is None or not len(m) or annual <= 0:
+        return
+    rows = m[m["measure"].astype(str).str.contains("led|light", case=False)]
+    kwh = (
+        pd.to_numeric(rows["qty"], errors="coerce") * pd.to_numeric(rows["existing_watts"], errors="coerce")
+        * pd.to_numeric(rows["hours_per_day"], errors="coerce")
+        * pd.to_numeric(rows["days_per_year"], errors="coerce")).sum() / 1000
+    if kwh / annual > 0.35:
+        msg = (f"The lighting inputs imply {kwh / annual:.0%} of the site's yearly units. Verify the fitting count, "
+               "watts and hours before relying on the lighting or solar savings.")
+        res["warnings"].append(msg)
+        res["assumptions"].append(msg)
+
+
 def add_recommendations(res, df, p):
     """Adds the specific recommendations to res["actions"] (and res["assumptions"], res["hints"])."""
     A, unit = res["actions"], res["unit"]
@@ -754,6 +803,13 @@ def add_recommendations(res, df, p):
         USK.us_actions(res, df, p, add)          # US rules from the DOE/ORNL guide (power factor, ratchet, sales tax)
     _ppd(res, df, p, add)
     _efficiency(res, df, p, tv, unit, add)
+    for key, title, why in (
+            ("has_hvac", "Review HVAC schedules and setpoints", "Check run hours, setpoints and unit condition against occupancy."),
+            ("has_chargers", "Move forklift charging away from the peak", "Log when chargers run and compare with the peak time."),
+            ("has_docks", "Check dock door seals and open time", "Open or poorly sealed docks let conditioned air out.")):
+        if p.get(key) == "Yes":
+            add(title, why, "Low", "none", None, None, "not valued: needs a site measurement", None, "", "")
+    _check_lighting(res, p)
     if "grid_support_charge" in df.columns and df["grid_support_charge"].fillna(0).abs().sum() > 0:
         lab = MK.get_market(p.get("market"))["labels"]["grid_support_charge"].lower()
         if not tv.empty and float(tv["rider"].mean()) > 0:
