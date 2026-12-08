@@ -418,7 +418,9 @@ def us_actions(res, df, p, add):
                     base_s = EC.billed_demand_series(pfd["max_demand_kva"], pfd["pf"], req, rp)
                     fix_s = EC.billed_demand_series(pfd["max_demand_kva"], [max(q, req) for q in pfd["pf"]], req, rp)
                     full = max(annual, float((base_s["billed"] - fix_s["billed"]).clip(lower=0).sum()) * rate / len(t) * 12)
-                w = pfd.loc[pfd["pf"].idxmin()]
+                w = max((r_ for _, r_ in pfd.iterrows() if r_["pf"] < req),
+                        key=lambda r_: capacitor_kvar(float(r_["max_demand_kva"]), float(r_["pf"]), req),
+                        default=pfd.loc[pfd["pf"].idxmin()])
                 kvar = capacitor_kvar(float(w["max_demand_kva"]), float(w["pf"]), req)
                 A[:] = [a for a in A if not a["title"].startswith("Raise the power factor")]
                 res["kpi"]["kvar"], res["kpi"]["pf_pen"] = float(kvar), pen
