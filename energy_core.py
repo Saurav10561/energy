@@ -102,6 +102,62 @@ def pf_penalty_kva_billed(billed_kva, pf, rate_per_kva):
     return _f(rate_per_kva, 0.0) * _f(billed_kva, 0.0) * (1.0 - pf)
 
 
+# ------------------------------------------------------------ reading dates safely
+def parse_times(values, prefer_dayfirst=False):
+    """Parse a column of timestamps without guessing the day/month order blindly.
+
+    pandas reads a whole column with ONE inferred format, so a month-first file read as day-first silently turns
+    5-12 Oct into May-Dec and drops every row whose day is above 12. Here both orders are tried and the one that
+    keeps more rows, runs forward in time and spans the shortest period wins. On a tie the preferred order is used.
+    Returns (timestamps, info) with info = {order, dropped, total}.
+    ISO dates (2026-10-07 ...) are unambiguous and are read as they are."""
+    s = pd.Series(values).astype(str).str.strip()
+    total = len(s)
+    iso = s.str.match(r"^\d{4}-\d{1,2}-\d{1,2}").mean() > 0.9 if total else False
+    best, best_key, best_order = None, None, None
+    orders = [False] if iso else [bool(prefer_dayfirst), not bool(prefer_dayfirst)]
+    for df_ in orders:
+        t = pd.to_datetime(s, errors="coerce", dayfirst=df_)
+        ok = t.dropna()
+        d = ok.diff().dropna()
+        mono = float((d >= pd.Timedelta(0)).mean()) if len(d) else 0.0
+        med = d.median() if len(d) else None
+        reg = float((d == med).mean()) if len(d) and med is not None else 0.0
+        span = (ok.iloc[-1] - ok.iloc[0]).total_seconds() / 86400 if len(ok) > 1 else 0.0
+        key = (len(ok), round(mono, 3), round(reg, 3), -span)
+        if best is None or key > best_key:
+            best, best_key, best_order = t, key, df_
+    info = {"order": "ISO" if iso else ("day-first" if best_order else "month-first"),
+            "dropped": int(best.isna().sum()), "total": total}
+    return best, info
+
+
+def infer_pf_required(recorded, billed, pf, candidates=(0.80, 0.85, 0.90, 0.92, 0.95, 0.97, 1.0), tol=0.006):
+    """Work out the utility's minimum power factor from the bills themselves.
+
+    Where demand is billed on kW with a power-factor clause, billed = recorded x PFreq / PF in every month that PF is
+    below PFreq. Each candidate requirement is tried; the one that reproduces the billed demand (within `tol`) in the
+    most months wins. Needs at least 3 months where billed demand sits above recorded demand AND matches.
+    Returns {"req", "months" (indices that match), "n"} or None."""
+    rec = [_f(x) for x in recorded]
+    bil = [_f(x) for x in billed]
+    pfs = []
+    for x in pf:
+        x = _f(x)
+        pfs.append(x / 100.0 if np.isfinite(x) and x > 1.5 else x)
+    best = None
+    for req in candidates:
+        hits = []
+        for i, (r, b, q) in enumerate(zip(rec, bil, pfs)):
+            if not (np.isfinite(r) and np.isfinite(b) and np.isfinite(q)) or r <= 0 or not (0 < q < req):
+                continue
+            if b > r * 1.005 and abs(b - r * req / q) <= tol * b:
+                hits.append(i)
+        if len(hits) >= 3 and (best is None or len(hits) > best["n"]):
+            best = {"req": req, "months": hits, "n": len(hits)}
+    return best
+
+
 # ------------------------------------------------------------ billing demand
 def ratchet_floor(prior_values, pct, window=RATCHET_WINDOW):
     """pct % of the highest value in the last `window` entries of `prior_values` (oldest first)."""
