@@ -12,6 +12,14 @@ NA = "Not provided"
 
 def _verify(title):
     t = title.lower()
+    if "sales-tax" in t:
+        return "Tax line on later bills and any refund notice"
+    if "correct the" in t:
+        return "Credit on a later bill"
+    if "power factor" in t:
+        return "Power factor and billed kW on later bills"
+    if "sub-meter" in t:
+        return "No saving claimed"
     if "solar" in t:
         return "Inverter generation and export meter readings"
     if "demand" in t or "charging" in t:
@@ -23,7 +31,11 @@ def _verify(title):
 
 def _effects(title):
     t = title.lower()
+    if any(w in t for w in ("sales-tax", "correct the", "sub-meter")):
+        return "Paperwork or metering only; no change to comfort expected"
     for words, text in (
+            (("power factor",), "Capacitor safety, harmonics and over-correction"),
+            (("compressed",), "Production air pressure during and after repairs"),
             (("solar",), "Roof structure, warranty, fire access and utility interconnection"),
             (("led", "light"), "Light levels, glare and safety in aisles and docks"),
             (("hvac",), "Worker comfort, heat stress and stored-goods temperature limits"),
@@ -103,21 +115,6 @@ def sections(res, ctx, params, h2, body, cell):
     rows += [[a["title"], _effects(a["title"])] for a in res["actions"]]
     S.append(table(rows, (6, 11)))
 
-    S.append(Paragraph("Photos and attachments", h2))
-    files = f.get("files") or []
-    if not files:
-        S.append(P("None provided.", body))
-    for name, data in files:
-        if name.lower().endswith((".png", ".jpg", ".jpeg")):
-            try:
-                w, h = ImageReader(io.BytesIO(data)).getSize()
-                k = min(12 * cm / w, 9 * cm / h)
-                S += [Image(io.BytesIO(data), w * k, h * k), P(name, body)]
-            except Exception:
-                S.append(P(f"{name}: the image could not be read.", body))
-        else:
-            S.append(P(f"Supplied separately: {name}", body))
-
     S.append(Paragraph("Monthly utility data", h2))
     rows = [["Month", "Days", res.get("unit", "kWh"), "Per day", "Bill"]]
     for _, r in res["usage"].iterrows():
@@ -134,6 +131,21 @@ def sections(res, ctx, params, h2, body, cell):
         rows.append([i, a["title"], kind, _verify(a["title"])])
     S.append(table(rows, (1.7, 6, 2.8, 6.5)))
     S.append(P("Priority follows the order of the recommendations table. Agree the baseline period before any work.", body))
+
+    S.append(Paragraph("Photos and attachments", h2))
+    files = f.get("files") or []
+    if not files:
+        S.append(P("None provided.", body))
+    for name, data in files:
+        if name.lower().endswith((".png", ".jpg", ".jpeg")):
+            try:
+                w, h = ImageReader(io.BytesIO(data)).getSize()
+                k = min(12 * cm / w, 9 * cm / h)
+                S += [Image(io.BytesIO(data), w * k, h * k), P(name, body)]
+            except Exception:
+                S.append(P(f"{name}: the image could not be read.", body))
+        else:
+            S.append(P(f"Supplied separately: {name}", body))
 
     S.append(Paragraph("Review and sign-off", h2))
     S.append(table([["Role", "Name and qualification", "Signature", "Date"],
