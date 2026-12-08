@@ -302,9 +302,18 @@ ENERGY_PARTS = ("energy_charge", "fixed_charge", "demand_charge", "wheeling_char
 
 def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_total=0.01):
     """Arithmetic checks on each bill, the kind a utility-bill auditor runs before claiming a refund.
-    Returns a list of dicts: level (RED/AMBER/INFO), month, msg. Every message says what to check."""
+    Returns a list of dicts: level (RED/AMBER/INFO), month, msg. Every message says what to check.
+    Billed demand above recorded demand is first tested against a power-factor clause and a ratchet inferred from the
+    bills themselves; months they explain are grouped into one finding instead of one flag per month."""
     out = []
-    for _, r in df.sort_values("month").iterrows():
+    df = df.sort_values("month")
+    rules = USK.infer_billing_rules(df)
+    req = rules["pf_required"]
+    rmonths = set(rules["ratchet_months"])
+    rates = df["demand_rate"].dropna() if "demand_rate" in df.columns else []
+    drate = float(rates.iloc[-1]) if len(rates) else 0.0
+    pf_rows, ratchet_rows = [], []
+    for _, r in df.iterrows():
         m = r["month"]
         g = lambda k: _f(r.get(k))
         kwh, ec, er = g("kwh"), g("energy_charge"), g("energy_rate")
@@ -329,33 +338,56 @@ def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_t
                 out.append(dict(level="RED" if diff > 0 else "AMBER", month=m, msg=(
                     f"Demand charge {dc:,.0f} is {diff:+.0%} against {dr:g} x {base:,.1f} = {exp:,.0f}. Check the "
                     "billing demand, the rate, and any seasonal or tiered demand rates.")))
+        pf, pfa = g("power_factor"), g("pf_adjustment")
+        pf = pf / 100 if pf > 1.5 else pf
+        pf_explained = False
         if bd > 0 and rec > 0:
             if bd < rec * 0.99:
                 out.append(dict(level="AMBER", month=m, msg=(
                     f"Billed demand {bd:,.1f} is below recorded demand {rec:,.1f}. This is unusual; check which "
                     "reading is which, or whether a demand cap or special contract applies.")))
-            elif bd > rec * 1.05:
-                out.append(dict(level="INFO", month=m, msg=(
-                    f"Billed demand {bd:,.1f} is above recorded demand {rec:,.1f}. A ratchet or minimum-demand clause "
-                    "may explain it; confirm that your rate schedule has such a clause and that the earlier peak it "
-                    "refers to is real.")))
+            elif bd > rec * 1.005:
+                if req > 0 and 0 < pf < req and abs(bd - rec * req / pf) <= 0.006 * bd:
+                    pf_explained = True
+                    pf_rows.append((m, rec, bd))
+                elif m in rmonths:
+                    ratchet_rows.append((m, rec, bd))
+                elif bd > rec * 1.05:
+                    out.append(dict(level="INFO", month=m, msg=(
+                        f"Billed demand {bd:,.1f} is above recorded demand {rec:,.1f}. A ratchet or minimum-demand clause "
+                        "may explain it; confirm that your rate schedule has such a clause and that the earlier peak it "
+                        "refers to is real.")))
         tot = g("gross_amount") if np.isfinite(g("gross_amount")) else g("total_current_charges")
         parts = [g(k) for k in list(items) if np.isfinite(g(k))]
         if np.isfinite(tot) and tot > 0 and len(parts) >= 3:
-            s = sum(parts)
-            if abs(s - tot) / tot > tol_total:
+            s_ = sum(parts)
+            if abs(s_ - tot) / tot > tol_total:
                 out.append(dict(level="AMBER", month=m, msg=(
-                    f"The line items add to {s:,.0f} but the bill's total is {tot:,.0f} ({(s - tot) / tot:+.1%}). "
+                    f"The line items add to {s_:,.0f} but the bill's total is {tot:,.0f} ({(s_ - tot) / tot:+.1%}). "
                     "A line item was missed, mis-read, or the bill has an adjustment we did not capture.")))
-        pf, pfa = g("power_factor"), g("pf_adjustment")
-        pf = pf / 100 if pf > 1.5 else pf
-        if 0 < pf < pf_floor and not (np.isfinite(pfa) and pfa != 0):
+        if 0 < pf < pf_floor and not (np.isfinite(pfa) and pfa != 0) and not pf_explained:
             out.append(dict(level="INFO", month=m, msg=(
                 f"Power factor was {pf:.2f} and no power-factor adjustment was billed. Check whether your rate has a "
                 "power-factor clause; if it does, a penalty may be coming, and if it does not, low power factor can "
                 "still raise kVA-based demand.")))
+    if pf_rows:
+        extra = sum(b - r for _, r, b in pf_rows)
+        cost = f", about {extra * drate:,.0f} in demand charges" if drate > 0 else ""
+        out.append(dict(level="AMBER", month=pf_rows[0][0], msg=(
+            f"Power factor adjustment found in {len(pf_rows)} month(s) ({pf_rows[0][0]} to {pf_rows[-1][0]}): billed demand "
+            f"equals recorded demand x {req:.2f} / power factor. That added {extra:,.0f} kW-months{cost}. The bills print "
+            "no separate penalty line, so it is easy to miss. Confirm the clause in the rate schedule; the fix is "
+            "power-factor correction.")))
+    if ratchet_rows:
+        extra = sum(b - r for _, r, b in ratchet_rows)
+        pct = f" about {rules['ratchet_pct']:.0f}% of an earlier adjusted peak" if rules["ratchet_pct"] else " a floor"
+        out.append(dict(level="INFO", month=ratchet_rows[0][0], msg=(
+            f"Billed demand was held at {rules['ratchet_floor']:,.1f} in {len(ratchet_rows)} month(s) "
+            f"({ratchet_rows[0][0]} to {ratchet_rows[-1][0]}) while recorded demand was lower: that is{pct}, the "
+            "signature of a ratchet clause. Confirm the clause and its percentage in the rate schedule and find the "
+            "peak that set it.")))
     # month-on-month energy price jumps
-    d = df.sort_values("month")
+    d = df
     rate = (d["energy_charge"] / d["kwh"].where(d["kwh"] > 0, d["units"])) if "energy_charge" in d.columns else None
     if rate is not None and rate.notna().sum() >= 2:
         pc = rate.pct_change()
@@ -363,13 +395,12 @@ def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_t
             out.append(dict(level="INFO", month=d.loc[i, "month"],
                             msg=(f"Energy cost per kWh moved {pc[i]:+.0%} from the month before. Fuel adjustments, "
                                  "seasonal rates or tier boundaries are the usual causes.")))
-    # ratchet / minimum-demand signature, and what the guide says about hidden power-factor penalties
-    d3 = df.sort_values("month")
-    if "max_demand_kva" in d3.columns and "billed_demand" in d3.columns:
-        z = d3[d3["max_demand_kva"].notna() & d3["billed_demand"].notna()]
+    # a ratchet that the power-factor test did not already group (flat billed demand, no adjustment data)
+    if not ratchet_rows and "max_demand_kva" in d.columns and "billed_demand" in d.columns:
+        z = d[d["max_demand_kva"].notna() & d["billed_demand"].notna()]
         if len(z) >= 3:
             det = USK.detect_ratchet(z["max_demand_kva"], z["billed_demand"])
-            if det["found"]:
+            if det["found"] and not any(x["msg"].startswith("Billed demand above recorded") for x in out):
                 a_, b_ = z["month"].iloc[det["months"][0]], z["month"].iloc[det["months"][-1]]
                 out.append(dict(level="INFO", month=a_, msg=(
                     f"Billed demand stayed at {det['floor']:,.1f} from {a_} to {b_} while recorded demand was lower. That is the "
@@ -438,14 +469,15 @@ def parse_interval_us(raw):
     tcands += [c for c in d.columns if any(k in low[c] for k in ("date", "time")) and c not in tcands]
     if not tcands:
         raise ValueError("No date/time column found.")
-    t = pd.to_datetime(d[tcands[0]], errors="coerce")
+    t, tinfo = EC.parse_times(d[tcands[0]])
     if tcands[0] != tcands[-1] and t.notna().mean() < 0.5 and len(tcands) > 1:
-        t = pd.to_datetime(d[tcands[0]].astype(str) + " " + d[tcands[1]].astype(str), errors="coerce")
+        t, tinfo = EC.parse_times(d[tcands[0]].astype(str) + " " + d[tcands[1]].astype(str))
+    lost = f" {tinfo['dropped']} reading(s) with an unreadable date were left out." if tinfo["dropped"] else ""
     kw_c = [c for c in d.columns if re.search(r"\bkw\b|demand", low[c]) and "kwh" not in low[c]]
     kwh_c = [c for c in d.columns if "kwh" in low[c] or re.search(r"usage|consumption|value", low[c])]
     note = ""
     if kw_c:
-        v, note = _num(d[kw_c[0]]), f"Using '{kw_c[0]}' as kW demand."
+        v, note = _num(d[kw_c[0]]), f"Using '{kw_c[0]}' as kW demand ({tinfo['order']} dates).{lost}"
         kw = v
     elif kwh_c:
         e = _num(d[kwh_c[0]])
@@ -457,7 +489,7 @@ def parse_interval_us(raw):
             raise ValueError("Could not work out the interval length.")
         x["kw"] = x["e"] * 60.0 / mins
         return x[["t", "kw"]].reset_index(drop=True), (
-            f"Using '{kwh_c[0]}' as energy per {mins:.0f}-minute interval and converting it to kW.")
+            f"Using '{kwh_c[0]}' as energy per {mins:.0f}-minute interval and converting it to kW ({tinfo['order']} dates).{lost}")
     else:
         raise ValueError("No kW or kWh column found.")
     x = pd.DataFrame({"t": t, "kw": kw}).dropna().sort_values("t")
@@ -546,9 +578,12 @@ def render_us_tools(res, cur="$", items=None, market="United States", area_unit=
             st.success("No arithmetic inconsistencies found in the bills supplied.")
         for f in fl:
             {"RED": st.error, "AMBER": st.warning, "INFO": st.info}[f["level"]](f"{f['month']}: {f['msg']}")
+        shown = fl[:15]
         keep("Bill audit", [f"{len(fl)} item(s) flagged for follow-up with the utility." if fl else
                             "No arithmetic inconsistencies were found in the bills supplied."] +
-             [f"{f['month']}: {f['msg']}" for f in fl[:8]])
+             [f"{f['month']}: {f['msg']}" for f in shown] +
+             ([f"... and {len(fl) - len(shown)} more flag(s); see the Bill audit tool in the app."]
+              if len(fl) > len(shown) else []))
 
     elif sec == US_SECTIONS[1]:
         k = demand_kpis(u)
