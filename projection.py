@@ -112,6 +112,10 @@ def project_one(t, p, month, change_pct=0.0, band_pct=10.0, method=None, ranking
         last = p.iloc[-1]
         fixed = sum(float(last[c]) for c in ("fixed_charge", "demand_charge") if c in last.index and pd.notna(last[c]))
         var = (float(last["cost"]) - fixed) / float(last["units"])
+        same = p[p["month"].str[5:7] == f"{tp.month:02d}"]
+        if key == "same_month" and len(same) and "demand_charge" in same.columns and pd.notna(same.iloc[-1]["demand_charge"]):
+            old = last.get("demand_charge")
+            fixed += float(same.iloc[-1]["demand_charge"]) - (float(old) if pd.notna(old) else 0.0)
         cost = [fixed + x * var for x in units]
     return {"month": str(tp), "method": key, "ref": ref, "n_months": len(t),
             "units_low": units[0], "units_mid": units[1], "units_high": units[2],
