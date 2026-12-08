@@ -302,7 +302,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         for m in used_m:
             if m in month_kwh:
                 used_m[m] = min(used_m[m], gen_m[m] * _self_use(lg["series"], month_kwh[m], gen_m[m]))
-        res.setdefault("hints", []).append(
+        res.setdefault("assumptions", []).append(
             "Solar self-use was matched to the logger readings using an approximate 06:00 to 18:00 sun curve. "
             "Confirm with hourly PVGIS data.")
     gen_y, used_y = sum(gen_m.values()), sum(used_m.values())
@@ -338,7 +338,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     rebate_txt = ", after the daytime rebate you give up" if (india and has_zones) else ""
     unit_word = "kVAh" if unit == "kVAh" else "kWh"
     lim_why = (f" The size is limited by the {limiter}." if limiter and limiter != "daytime load" else "")
-    why = (f"Your plant draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
+    why = (f"Your site draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
            f"system (about {kwp * SQM_PER_KWP:,.0f} sq m of shadow-free roof at {SQM_PER_KWP:g} sq m per kWp) can feed the site directly instead of "
            f"exporting. At this site it should generate about {gen_y:,.0f} kWh a year, and {fully:.0f}% of that "
            f"replaces grid units. Each unit it replaces saves about {_r(p_lo)} to {_r(p_hi)} on your bill{rebate_txt}. "
@@ -635,7 +635,7 @@ def _peak_us(res, df, p, add):
     which = "power-factor-adjusted (billed) demand" if pf_adj else "recorded demand"
     why = (f"Demand charges bill the highest {unit_d} in the month. Your highest {which} was {peak:,.1f} {unit_d}, "
            f"and every 10 {unit_d} removed from the monthly peak is worth about {per10:,.0f} a year ({rate:g} x 12 x 10). "
-           f"{rtxt}Stagger the starts of the largest motors, stop equipment overlapping at the same hour, and set a "
+           f"{rtxt}Stagger the starts of the largest loads, stop equipment overlapping at the same hour, and set a "
            "demand alarm or controller just under the target. Peaks set in one 15-minute window, so find out what "
            "runs together at that hour first.")
     note = (f"assumes a 10% to 20% cut in {'billed' if pf_adj else 'recorded'} demand in every month; "
