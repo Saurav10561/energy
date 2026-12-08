@@ -784,7 +784,10 @@ def extend(res, df, p):
     # capacitor bank sizing
     d = df[df["power_factor"].notna() & df["max_demand_kva"].notna()].tail(6)   # recent months only
     if len(d):
-        r = d.loc[d["power_factor"].idxmin()]
+        q_ = d["power_factor"].where(d["power_factor"] <= 1.5, d["power_factor"] / 100).clip(0.01, 1)
+        need = d["max_demand_kva"] * np.tan(np.arccos(q_))
+        need -= d["max_demand_kva"] * np.tan(np.arccos(p.get("pf_target") or 0.95))
+        r = d.loc[need.idxmax()]
         pf = r["power_factor"] / 100 if r["power_factor"] > 1.5 else r["power_factor"]
         target = p.get("pf_target") or 0.95
         _req = float(p.get("pf_required") or 0)
@@ -810,7 +813,12 @@ def extend(res, df, p):
         F.append((OK, f"Daily use ranged from {daily.min():.0f} {unit}/day ({u.loc[lo_i, 'month']}) to "
                       f"{daily.max():.0f} {unit}/day ({u.loc[hi_i, 'month']}). The lowest month is "
                       f"{daily.min() / avg * 100:.0f}% of the average daily use."))
-        if daily.min() / avg > 0.85:
+        if "energy_charge" in df.columns and "kwh" in df.columns:
+            er = (df["energy_charge"] / df["kwh"]).replace([np.inf, -np.inf], np.nan).dropna()
+            if len(er) >= 4 and er.iloc[:3].median() > 0 and abs(er.iloc[-1] / er.iloc[:3].median() - 1) > 0.03:
+                F.append((OK, f"The energy charge per kWh moved from {er.iloc[:3].median():.4f} (early months) to "
+                              f"{er.iloc[-1]:.4f} (latest bill), which changes the cost per unit."))
+        if daily.min() / avg > 0.85 and daily.max() / daily.min() < 1.2:
             F.append((CHECK, "Usage barely changes through the year, so most consumption looks always-on. "
                              "Check equipment that runs 24 hours (cooling, pumps, standby loads)."))
             act("Review always-on loads", "Daily use stays close to the average in every month.", CHECK,
@@ -1244,8 +1252,11 @@ def build_pdf(res, ctx, summary, params):
           P("This is a desk-based review of the electricity bills supplied, not a certified energy audit. "
             "It follows the usual audit sequence: (1) data collection from the bills, (2) analysis of usage, "
             "cost, demand and power factor, (3) recommendations with estimated savings and payback. "
-            "No on-site measurements were taken."
-            + ((" " + MK.get_market(params.get("market"))["scope_note"])
+            + ("On-site measurements are limited to the logger file supplied." if params.get("logger") else
+               "No on-site measurements were taken.")
+            + (" Site conditions are as stated by the preparer and were not independently verified. This is not "
+               "a certified Level 1, 2 or 3 audit." if (ctx.get("facility") or {}).get("observed") else
+               (" " + MK.get_market(params.get("market"))["scope_note"])
                if MK.get_market(params.get("market"))["scope_note"] else ""))]
     dc = [[Paragraph(h, cellb) for h in ("Data collected", "Coverage")],
           [P("Months with usage data", cell), P(cov["n_months"], cell)],
