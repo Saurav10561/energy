@@ -248,6 +248,8 @@ def analyze(df, p, temp_fn=None):
             p[key] = float(df[colname].dropna().iloc[-1])
             auto.append(f"{label}: {p[key]:g} (read from the bill)")
 
+    energy_user = bool(p.get("energy_rate"))     # typed by the preparer: applies to every month
+    demand_user = bool(p.get("demand_rate"))
     fill("energy_rate", "energy_rate", "Energy charge per unit")
     fill("demand_rate", "demand_rate", f"Demand charge per {p.get('demand_unit') or 'kVA'} per month")
     fill("min_pct", "min_billing_pct", "Minimum billing demand (% of contract)")
@@ -322,6 +324,17 @@ def analyze(df, p, temp_fn=None):
         for _, r in up[up["rate"] > 1.08 * up["prev"]].iterrows():
             extra = (r["rate"] - r["prev"]) * r["units"]
             jumped.add(r["month"])
+            if "energy_rate" in up.columns and pd.notna(r["prev_month"]):
+                _pr = up.loc[up["month"] == r["prev_month"], "energy_rate"]
+                if len(_pr) and pd.notna(_pr.iloc[0]) and pd.notna(r["energy_rate"]) and _pr.iloc[0] > 0 \
+                        and abs(r["energy_rate"] / _pr.iloc[0] - 1) > 0.01:
+                    explained.add(r["month"])
+                    F.append((OK, f"The energy rate printed on the bills changed from {_pr.iloc[0]:g} to "
+                                  f"{r['energy_rate']:g} per {unit} in {r['month']} "
+                                  f"({(r['energy_rate'] / _pr.iloc[0] - 1) * 100:+.0f}%). Cost per {unit} rose "
+                                  f"{(r['rate'] / r['prev'] - 1) * 100:.0f}% because of this tariff change, "
+                                  "not because of a billing error."))
+                    continue
             vr = var_rate(r)
             vp = var_rate(up[up["month"] == r["prev_month"]].iloc[0]) if pd.notna(r["prev_month"]) else np.nan
             if np.isfinite(vr) and np.isfinite(vp) and vp > 0 and abs(vr / vp - 1) < 0.03:
@@ -408,11 +421,20 @@ def analyze(df, p, temp_fn=None):
             bu = r["kvah"] if unit == "kVAh" and pd.notna(r["kvah"]) else r["units"]
             if pd.isna(bu):
                 continue
-            exp = bu * p["energy_rate"]
+            # use the rate printed for THIS month when the bills carry one (rates change during the year);
+            # a rate typed by the preparer still applies to every month
+            row_rate = r["energy_rate"] if ("energy_rate" in df.columns and pd.notna(r["energy_rate"])
+                                            and r["energy_rate"] > 0 and not energy_user) else p["energy_rate"]
+            exp = bu * row_rate
             if exp > 0 and abs(r["energy_charge"] - exp) > 0.03 * exp:
                 F.append((CHECK, f"Energy charge in {r['month']} was {r['energy_charge']:,.0f}, but "
-                                 f"{bu:,.0f} {unit} at the rate {p['energy_rate']:g} would be {exp:,.0f}. "
+                                 f"{bu:,.0f} {unit} at the rate {row_rate:g} would be {exp:,.0f}. "
                                  "Slab rates or tiers may explain this; compare with the " + MK.get_market(p.get("market"))["tariff_doc"] + "."))
+                if r["energy_charge"] > exp:
+                    act(f"Ask the utility to correct the {r['month']} energy charge",
+                        f"The energy charge was {r['energy_charge']:,.0f} but {bu:,.0f} {unit} at {row_rate:g} is {exp:,.0f}.",
+                        OK, "Low", kind="oneoff", lo=float(r["energy_charge"] - exp), hi=float(r["energy_charge"] - exp),
+                        note="one-off refund if the utility confirms the error (calculated from the bill)")
     if p["demand_rate"] > 0:
         rows = df[df["demand_charge"].notna() & (df["billed_demand"].notna() |
                                                  (df["max_demand_kva"].notna() & df["contracted_kva"].notna()))]
@@ -423,6 +445,12 @@ def analyze(df, p, temp_fn=None):
             if exp > 0 and abs(r["demand_charge"] - exp) > 0.03 * exp:
                 F.append((CHECK, f"Demand charge in {r['month']} was {r['demand_charge']:,.0f}, but "
                                  f"{billing:.1f} billing demand at {p['demand_rate']:g} would be {exp:,.0f}."))
+                if r["demand_charge"] > exp:
+                    act(f"Ask the utility to correct the {r['month']} demand charge",
+                        f"The demand charge was {r['demand_charge']:,.0f} but {billing:.1f} billing demand at "
+                        f"{p['demand_rate']:g} is {exp:,.0f}.",
+                        OK, "Low", kind="oneoff", lo=float(r["demand_charge"] - exp), hi=float(r["demand_charge"] - exp),
+                        note="one-off refund if the utility confirms the error (calculated from the bill)")
 
     # ----- existing on-site solar (net metering): billed units are net of exports -----
     if "solar_gen_kwh" in df.columns and df["solar_gen_kwh"].fillna(0).gt(0).any():
@@ -756,7 +784,8 @@ def extend(res, df, p):
         r = d.loc[d["power_factor"].idxmin()]
         pf = r["power_factor"] / 100 if r["power_factor"] > 1.5 else r["power_factor"]
         target = p.get("pf_target") or 0.95
-        if 0 < pf < target:
+        _req = float(p.get("pf_required") or 0)
+        if 0 < pf < target and not (_req > 0 and pf >= _req):    # no penalty at the utility's minimum: no capacitor sizing
             kw = r["max_demand_kva"] if str(r.get("demand_unit", "")).lower() == "kw" else r["max_demand_kva"] * pf
             kvar = kw * (np.tan(np.arccos(pf)) - np.tan(np.arccos(target)))
             F.append((CHECK, f"Power factor was {pf:.2f} in {r['month']}. Raising it to {target:.2f} at about "
@@ -880,10 +909,19 @@ def extend(res, df, p):
                 act("Reduce short demand spikes (stagger motor starts)", why_s + " " + held, CHECK, "Low",
                     note="not valued: this spike did not set the billed demand in the month logged")
             elif dr > 0:
-                full = (lg["max"] - lg["p95"]) * dr * 12
-                act("Reduce short demand spikes (stagger motor starts)", why_s,
+                # value only the months whose recorded demand is near the logged peak: a spike seen in one
+                # season is not assumed to set the bill in all 12 months
+                if "max_demand_kva" in df.columns and df["max_demand_kva"].notna().any():
+                    n_peak = int((df["max_demand_kva"] >= 0.9 * lg["max"]).sum())
+                else:
+                    n_peak = 12
+                n_peak = max(1, n_peak)
+                full = (lg["max"] - lg["p95"]) * dr * n_peak
+                act("Reduce short demand spikes (stagger motor starts)",
+                    why_s + f" Valued for the {n_peak} month(s) whose recorded demand is within 10% of the logged peak.",
                     CHECK, "Low", kind="annual", lo=full * 0.5, hi=full,
-                    note="only if this spike sets the billed demand; kW and kVA treated as equal")
+                    note="only if this spike sets the billed demand; kW and kVA treated as equal; "
+                         "overlaps the monthly demand-peak action, counted once in the total")
             else:
                 act("Reduce short demand spikes (stagger motor starts)", why_s,
                     CHECK, "Low", note="enter the demand charge rate to estimate the saving")
@@ -1341,8 +1379,9 @@ def build_pdf(res, ctx, summary, params):
                 if ctx.get("proj_change"):
                     note += f"An activity change of {ctx['proj_change']:+.0f}% was applied. "
                 if bt.get("n_tests"):
-                    note += (f"Back-test grade: {bt['grade']} (average error {bt['mape_units']:.0f}% on units). "
-                             + bt["note"])
+                    note += ((bt["note"] if bt.get("seasonal") else
+                              f"Back-test grade: {bt['grade']} (average error {bt['mape_units']:.0f}% on units). "
+                              + bt["note"]))
                 else:
                     note += "Too few bills to back-test, so treat this as a scenario, not a forecast."
                 S += [P(note, small)]
