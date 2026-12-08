@@ -574,6 +574,8 @@ def render_us_tools(res, cur="$", items=None, market="United States", area_unit=
         pf_floor = st.number_input("Flag power factor below", min_value=0.5, max_value=1.0, value=0.90, step=0.01,
                                    key="us_pf_floor")
         fl = bill_audit(res["_df"] if "_df" in res else u, items, pf_floor=pf_floor)
+        if not res.get("_manufacturing", True):
+            fl = [x for x in fl if "exempt a manufacturer" not in x["msg"]]
         if not fl:
             st.success("No arithmetic inconsistencies found in the bills supplied.")
         for f in fl:
