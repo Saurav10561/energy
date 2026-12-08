@@ -345,6 +345,38 @@ def _pf_val(x):
     return x / 100.0 if np.isfinite(x) and x > 1.5 else x
 
 
+def infer_billing_rules(df):
+    """What the bills say about the rate schedule when the preparer has not entered it.
+
+    * pf_required: the minimum power factor, when billed demand = recorded x PFreq / PF in at least 3 months
+      (energy_core.infer_pf_required).
+    * ratchet_pct: the ratchet share, when billed demand is held flat above the power-factor-adjusted demand and
+      equals a steady share (snapped to the nearest 5%) of an earlier adjusted peak in the data.
+    Everything returned is an inference from the bills and is flagged as such by the callers."""
+    out = {"pf_required": 0.0, "pf_months": 0, "ratchet_pct": 0.0, "ratchet_floor": None, "ratchet_months": []}
+    need = {"max_demand_kva", "billed_demand", "power_factor", "month"}
+    if df is None or not need <= set(df.columns):
+        return out
+    z = df.sort_values("month")
+    z = z[z["max_demand_kva"].notna() & z["billed_demand"].notna()]
+    if len(z) < 3:
+        return out
+    inf = EC.infer_pf_required(z["max_demand_kva"], z["billed_demand"], z["power_factor"])
+    if inf:
+        out["pf_required"], out["pf_months"] = float(inf["req"]), int(inf["n"])
+    req = out["pf_required"]
+    adj = [EC.pf_adjusted_demand(r, _pf_val(q), req) if req > 0 else r
+           for r, q in zip(z["max_demand_kva"], z["power_factor"])]
+    det = detect_ratchet(z["max_demand_kva"], z["billed_demand"], adj)
+    if det["found"] and det["kind"] == "ratchet" and det["implied_pct"]:
+        pct = float(det["implied_pct"])
+        snap = round(pct / 5) * 5
+        out["ratchet_pct"] = float(snap if abs(pct - snap) <= 1.5 else round(pct))
+        out["ratchet_floor"] = float(det["floor"])
+        out["ratchet_months"] = [z["month"].iloc[i] for i in det["months"]]
+    return out
+
+
 def us_actions(res, df, p, add):
     """Adds US recommendations built from the guide. `add` is recommendations.add_recommendations' helper:
     add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag='CHECK', basis='bill').
@@ -356,6 +388,15 @@ def us_actions(res, df, p, add):
     A = res["actions"]
     rate = float(p.get("demand_rate") or 0)
     req = float(p.get("pf_required") or 0)
+    inf = infer_billing_rules(d)
+    req_inferred = bool(p.get("_pf_inferred")) and req > 0       # already filled in from the bills by the caller
+    if req <= 0 and inf["pf_required"] > 0:
+        req, req_inferred = inf["pf_required"], True
+    if req_inferred:
+        res["kpi"]["pf_required_inferred"] = req
+    src_txt = (f"inferred from the bills: billed demand equals recorded demand x {req:.2f} / power factor in "
+               f"{inf['pf_months']} month(s); confirm it in the rate schedule" if req_inferred else
+               f"minimum power factor {req:.2f} entered by the preparer")
     dunit = str(p.get("demand_unit") or "kW")
     have_d = "max_demand_kva" in d.columns and d["max_demand_kva"].notna().any()
 
@@ -371,6 +412,12 @@ def us_actions(res, df, p, add):
             pen = float(t["penalty"].sum())
             if pen > 0.5:
                 annual = pen / len(t) * 12
+                full = annual
+                rp = float(p.get("ratchet_pct") or 0) or inf["ratchet_pct"]
+                if rp > 0:       # the adjusted peak also sets the ratchet floor, so fixing PF lowers later bills too
+                    base_s = EC.billed_demand_series(pfd["max_demand_kva"], pfd["pf"], req, rp)
+                    fix_s = EC.billed_demand_series(pfd["max_demand_kva"], [max(q, req) for q in pfd["pf"]], req, rp)
+                    full = max(annual, float((base_s["billed"] - fix_s["billed"]).clip(lower=0).sum()) * rate / len(t) * 12)
                 w = pfd.loc[pfd["pf"].idxmin()]
                 kvar = capacitor_kvar(float(w["max_demand_kva"]), float(w["pf"]), req)
                 A[:] = [a for a in A if not a["title"].startswith("Raise the power factor")]
@@ -379,17 +426,23 @@ def us_actions(res, df, p, add):
                     f"Power factor was below {req:.2f} in {int((t['penalty'] > 0).sum())} of {len(t)} month(s), lowest "
                     f"{low:.2f}. Billed demand was lifted by up to {float(t['extra_kw'].max()):.0f} kW, which cost about "
                     f"{pen:,.0f} in the {len(t)} month(s) read. About {kvar:.0f} kVAr of capacitors would reach {req:.2f} at the "
-                    "worst month. The penalty is usually not printed on the bill; it sits inside the demand charge.",
-                    "Medium", "annual", annual, annual,
-                    f"if the same penalty continues; minimum power factor {req:.2f} entered by the preparer",
+                    "worst month. The penalty is not printed as a separate line on the bill; it sits inside the demand charge."
+                    + (f" Because the adjusted peak also sets the ratchet floor, the full effect on the year's bills is about "
+                       f"{full:,.0f}." if full > annual + 1 else ""),
+                    "Medium", "annual", annual, full,
+                    f"if the same penalty continues; {src_txt}",
                     None,
-                    f"Adjusted demand = recorded kW x {req:.2f} / power factor when the power factor is below {req:.2f}. "
-                    f"Penalty = demand rate ({rate:g}) x (adjusted - recorded) summed over {len(t)} month(s) and scaled to 12. "
-                    "The ratchet is ignored, which understates the penalty in months where a ratchet binds.",
+                    f"Adjusted demand = recorded kW x {req:.2f} / power factor when the power factor is below {req:.2f} "
+                    f"({src_txt}). Adjustment cost = demand rate ({rate:g}) x (adjusted - recorded) summed over {len(t)} "
+                    f"month(s) and scaled to 12 = {annual:,.0f}."
+                    + (f" The higher figure re-bills the same months with the power factor at {req:.2f} and the "
+                       f"{rp:.0f}% ratchet, which no longer carries the inflated peak forward." if full > annual + 1 else ""),
                     "Confirm the sizing with a power analyser and decide static versus switched capacitors; do not "
                     "over-correct.", basis="bill")
-                asm.append(f"Power factor: the utility's minimum power factor of {req:.2f} was entered by the preparer; "
-                           "demand is billed on kW. Savings ignore the ratchet (conservative).")
+                asm.append(f"Power factor: the minimum power factor of {req:.2f} was "
+                           + ("inferred from the bills (billed demand matches recorded x required / actual power factor); "
+                              if req_inferred else "entered by the preparer; ")
+                           + "demand is billed on kW. Confirm it in the rate schedule.")
         elif dunit == "kVA" and rate > 0:
             pen = 0.0
             for _, r in pfd.iterrows():
