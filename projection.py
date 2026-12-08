@@ -10,7 +10,7 @@ import io
 import numpy as np
 import pandas as pd
 
-METHOD_LABEL = {"same_month": "Same month in the bills", "average": "Average of all loaded months",
+METHOD_LABEL = {"same_month": "Same month in the bills (seasonal)", "average": "Average of all loaded months",
                 "recent": "Average of the last 3 months", "latest": "Latest month repeated",
                 "scenario": "Scenario (little history)"}
 PREFER = ["recent", "latest", "average", "same_month"]      # tie-break order
@@ -21,6 +21,17 @@ def _tables(u):
     t = u[u["units"] > 0].copy().sort_values("month")
     t["d"] = t["units"] / t["days"]
     return t, t[t["cost"].notna()]
+
+
+SEASONAL_SWING = 1.25     # highest / lowest daily use that counts as a seasonal pattern
+
+
+def seasonal_applies(t):
+    """12 months covering every calendar month with a clear swing: repeat each month's own level."""
+    if len(t) < 12 or t["month"].str[5:7].nunique() < 12:
+        return False
+    lo = float(t["d"].min())
+    return lo > 0 and float(t["d"].max()) / lo >= SEASONAL_SWING
 
 
 def _level(t, tp, method, band):
@@ -115,6 +126,8 @@ def project_series(res, horizon, change_pct=0.0, band_pct=10.0):
     if t.empty:
         return pd.DataFrame()
     ranking = rank_methods(t, p, band_pct)
+    if seasonal_applies(t):        # use the same month of the year, not a flat repeat of the latest month
+        ranking = [("same_month", 0.0, 0)] + ranking
     start = pd.Period(t["month"].iloc[-1], freq="M")
     return pd.DataFrame([project_one(t, p, start + i, change_pct, band_pct, ranking=ranking)
                          for i in range(1, horizon + 1)])
@@ -140,6 +153,17 @@ def backtest(res, max_tests=6, band_pct=10.0):
             "one is used. It was chosen on the same months it is scored on, so the score is slightly optimistic. "
             "Same-month needs 13 or more months to be tested. Grade is a rule of thumb: average error up to "
             f"{GOOD:.0f}% good, up to {FAIR:.0f}% fair, above that weak.")
+    if seasonal_applies(t):
+        flat = f"{ranking[0][1]:.0f}%"
+        note = ("Usage swings with the season (highest month "
+                f"{t['d'].max() / t['d'].min():.1f} times the lowest), so each projected month repeats the same month "
+                "in the bills. With 12 months this method cannot be back-tested (it needs 13 or more), so no grade is "
+                f"given. For comparison, repeating the latest month scored {flat} average error on the last "
+                f"{len(d)} months, but it would miss the seasonal swing. Treat the projection as a seasonal planning "
+                "figure and update it when next year's bills arrive.")
+        return {"n_tests": len(d), "rows": d, "mape_units": mu, "mape_bill": mb,
+                "in_range_pct": float(d["in_range"].mean() * 100), "grade": "Not graded", "selected": "same_month",
+                "seasonal": True, "comparison": comp, "note": note}
     return {"n_tests": len(d), "rows": d, "mape_units": mu, "mape_bill": mb,
             "in_range_pct": float(d["in_range"].mean() * 100), "grade": grade, "selected": best,
             "comparison": comp, "note": note}
