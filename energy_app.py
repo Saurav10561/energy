@@ -14,6 +14,7 @@ from access import UsageStore, parse_codes, check_login, ADMIN_LABEL
 import markets as MK
 from us_tools import render_us_tools
 import energy_core as EC
+import auditor_ui
 try:
     from projection import project_series, backtest, make_projection_chart, METHOD_LABEL
     HAVE_PROJ = True
@@ -669,6 +670,7 @@ def parse_logger(raw, dayfirst=False):
             "night": night.mean() if len(night) else np.nan,
             "hourly": x.groupby(x["t"].dt.hour)["kw"].mean(),
             "months": sorted(x["t"].dt.strftime("%Y-%m").unique()),
+            "series": x[["t", "kw"]],
             "dropped": int(dropped), "n_file": int(n_file), "date_order": tinfo["order"],
             "first": x["t"].iloc[0], "last": x["t"].iloc[-1]}
 
@@ -912,7 +914,7 @@ def extend(res, df, p):
                 # value only the months whose recorded demand is near the logged peak: a spike seen in one
                 # season is not assumed to set the bill in all 12 months
                 if "max_demand_kva" in df.columns and df["max_demand_kva"].notna().any():
-                    n_peak = int((df["max_demand_kva"] >= 0.9 * lg["max"]).sum())
+                    n_peak = int(df["max_demand_kva"].between(0.9 * lg["max"], 1.1 * lg["max"]).sum())
                 else:
                     n_peak = 12
                 n_peak = max(1, n_peak)
@@ -1372,7 +1374,7 @@ def build_pdf(res, ctx, summary, params):
                                  P(bill, cell), P(METHOD_LABEL[x.method], cell)])
                 S += [table(rows, [2.2 * cm, 5.3 * cm, 5.3 * cm, 4.2 * cm]), Spacer(1, 4),
                       pic(make_projection_chart(res, pj, unit), 14 * cm)]
-                note = ("Demand and fixed charges are held at the latest bill and per-unit charges at the latest rates. "
+                note = ("Fixed charges are held at the latest bill and per-unit charges at the latest rates. Demand charges follow the same month last year for seasonal projections, otherwise the latest bill. "
                         "If the latest demand charge was set by a ratchet or a power-factor adjustment, the projection "
                         "carries that forward until the peak drops out or the power factor is corrected. A tariff or "
                         "fuel-adjustment change or a new demand peak would also move these figures. ")
@@ -1647,6 +1649,12 @@ def show_audit(df):
             st.warning("Enter the latitude and longitude to use the temperature comparison.")
             use_weather = False
 
+    with st.expander("Walk-through answers (unanswered items are not recommended)", expanded=True):
+        walk = {k: st.selectbox(q, ["Not checked", "Yes", "No"], key=k) for k, q in (
+            ("has_compressors", "Air compressors on site?"), ("has_motors", "Fans or pumps without speed drives?"),
+            ("has_hvac", "Is the space heated or cooled?"), ("has_chargers", "Electric forklift chargers?"),
+            ("has_docks", "Loading dock doors?"))}
+
     with st.expander("Advanced analysis (optional)"):
         pf_target = st.number_input("Target power factor", min_value=0.80, max_value=1.0, value=0.95, step=0.01)
         tod_shift_pct = st.number_input("Share of evening (zone D) units that could move to daytime (%), India bills with time-of-day zones",
@@ -1706,6 +1714,7 @@ def show_audit(df):
               "ratchet_pct": 0.0 if MKT["india_features"] else ratchet_pct,
               "min_bill_kw": 0.0 if MKT["india_features"] else min_bill_kw,
               "pf_required": 0.0 if MKT["india_features"] else pf_required}
+    params.update(walk)
     res = analyze(df, params)
     u = res["usage"]
     if u.empty:
@@ -1721,6 +1730,8 @@ def show_audit(df):
         st.caption("Filled from the bill: " + a_)
     for h_ in res.get("hints", []):
         st.info(h_)
+
+    auditor_ui.render(res, params, walk, gemini_client, GEMINI_MODEL)
 
     t, unit = res["totals"], res["unit"]
     c1, c2, c3 = st.columns(3)
