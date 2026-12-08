@@ -24,6 +24,8 @@ def _tables(u):
 
 
 SEASONAL_SWING = 1.25     # highest / lowest daily use that counts as a seasonal pattern
+MIN_BACKTESTS = 2         # rank_methods() needs at least this many replayed months per method
+SAME_MONTH_MIN_MONTHS = 12 + MIN_BACKTESTS   # same-month needs a full year behind each test month: 14 months for 2 tests
 
 
 def seasonal_applies(t):
@@ -80,7 +82,7 @@ def rank_methods(t, p, band=10.0, max_tests=6):
     out = []
     for m in PREFER:
         rows = _replay(t, p, m, band, max_tests)
-        if len(rows) >= 2:
+        if len(rows) >= MIN_BACKTESTS:
             out.append((m, float(np.mean([abs(r["units_error_pct"]) for r in rows])), len(rows)))
     return sorted(out, key=lambda x: (round(x[1], 6), PREFER.index(x[0])))
 
@@ -144,7 +146,11 @@ def backtest(res, max_tests=6, band_pct=10.0):
     if not ranking:
         return {"n_tests": 0, "rows": pd.DataFrame(), "comparison": "",
                 "note": "Back-test needs at least 3 months of bills (2 to project from, 1 to check against)."}
-    best = ranking[0][0]
+    seasonal = seasonal_applies(t)
+    sm_rows = _replay(t, p, "same_month", band_pct, max_tests) if seasonal else []
+    sm_tested = len(sm_rows) >= MIN_BACKTESTS
+    # when the projection uses same-month (seasonal) and it CAN be tested, grade that method, not the best flat one
+    best = "same_month" if (seasonal and sm_tested) else ranking[0][0]
     d = pd.DataFrame(_replay(t, p, best, band_pct, max_tests)).sort_values("month").reset_index(drop=True)
     mu = float(d["units_error_pct"].abs().mean())
     bills = d["bill_error_pct"].dropna()
@@ -155,22 +161,27 @@ def backtest(res, max_tests=6, band_pct=10.0):
     note = (f"Tested on {len(d)} past month(s): each is projected from the months before it and compared with "
             f"the actual. Methods compared (average error on units): {comp}. The best "
             "one is used. It was chosen on the same months it is scored on, so the score is slightly optimistic. "
-            "Same-month needs 13 or more months to be tested. Grade is a rule of thumb: average error up to "
+            f"Same-month needs {SAME_MONTH_MIN_MONTHS} or more months of bills to be tested (a full year behind each of "
+            f"{MIN_BACKTESTS} test months). Grade is a rule of thumb: average error up to "
             f"{GOOD:.0f}% good, up to {FAIR:.0f}% fair, above that weak.")
-    if seasonal_applies(t):
+    if seasonal and not sm_tested:
+        n = len(t)
         flat = f"{ranking[0][1]:.0f}%"
         note = ("Usage swings with the season (highest month "
                 f"{t['d'].max() / t['d'].min():.1f} times the lowest), so each projected month repeats the same month "
-                "in the bills. With fewer than 14 months this method cannot be back-tested (it needs 14 or more), so no grade is "
-                f"given. For comparison, repeating the latest month scored {flat} average error on the last "
+                f"in the bills. This review has {n} months of bills. Testing the same-month method needs a full year "
+                f"behind each test month and at least {MIN_BACKTESTS} test months, so {SAME_MONTH_MIN_MONTHS} months "
+                f"of bills; {n} allow only {len(sm_rows)}. No grade is given. "
+                f"For comparison, repeating the latest month scored {flat} average error on the last "
                 f"{len(d)} months, but it would miss the seasonal swing. Treat the projection as a seasonal planning "
                 "figure and update it when next year's bills arrive.")
         return {"n_tests": len(d), "rows": d, "mape_units": mu, "mape_bill": mb,
                 "in_range_pct": float(d["in_range"].mean() * 100), "grade": "Not graded", "selected": "same_month",
-                "seasonal": True, "comparison": comp, "note": note}
+                "seasonal": True, "comparison": comp, "note": note, "n_months": n,
+                "same_month_tests": len(sm_rows), "same_month_needs": SAME_MONTH_MIN_MONTHS}
     return {"n_tests": len(d), "rows": d, "mape_units": mu, "mape_bill": mb,
             "in_range_pct": float(d["in_range"].mean() * 100), "grade": grade, "selected": best,
-            "comparison": comp, "note": note}
+            "comparison": comp, "note": note, "n_months": len(t)}
 
 
 def method_summary(proj):
