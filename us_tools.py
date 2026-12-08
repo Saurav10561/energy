@@ -1,802 +1,658 @@
 """
-us_tools.py - analyses that US commercial and industrial energy auditors and bill reviewers rely on.
+us_knowledge.py - United-States-only billing knowledge for the Energy Audit app.
 
-Everything is arithmetic on the client's own bills (plus clearly labelled preparer inputs). Nothing calls an AI
-model. The functions are pure so they can be tested; render_us_tools() is the Streamlit layer on top.
+Everything here is specific to how US commercial and industrial electricity is sold and billed. The physics and
+arithmetic that hold in any market (power factor, demand windows, billed-demand ratchet maths, load factor, blended
+and marginal cost, bill recreation, calendarisation) live in energy_core.py and are only CALLED from here.
 
-Works for any market that bills kWh and demand (kW or kVA), so the app also offers it outside the US.
+Sources
+  * US DOE / Oak Ridge National Laboratory, "Understanding Your Utility Bills: Electricity" (ORNL/SPR-2021/1839) and
+    the DOE Better Plants webinar slides of the same name (14 Oct 2021).
+  * The Duquesne Light (Pennsylvania) summary bill used as the multi-meter sample.
+The guide's rates and worked examples are ILLUSTRATIONS. No tariff number here is a default for any customer: where a
+value is utility-specific (minimum power factor, ratchet %, tax exemption) the preparer enters it from the rate schedule.
 
-Conventions
-  * res["usage"] rows: month, units (kWh), max_demand_kva (recorded demand in the bill's demand unit, kW in the
-    US), billed_demand, demand_charge, energy_charge, cost, days, ...
-  * Ratchet: billing demand is never below `ratchet_pct` of the highest recorded demand in the previous 11 months
-    (a common US tariff clause; each utility defines its own, so the preparer enters it).
+Contents
+  rider and line classification   classify_line, normalize_bill_lines, RIDERS
+  demand                          detect_ratchet, ratchet_penalty_table, ratchet_after_cut, fourcp_demand,
+                                  excess_billed_demand
+  power factor                    pf_table, capacitor_kvar, PF_NOTES
+  money                           sales_tax_exemption, marginal_energy_year, savings_value, consolidation_saving
+  sample-bill arithmetic          pfm_billed_kw, demand_over_threshold, percent_rider, reconcile_sum
+  structures                      compare_structures, GUIDE_EXAMPLE
+  app hooks                       us_actions (recommendations), US_READER_RULES (bill-reading prompt), US_KB (chat),
+                                  US_CHECKLIST (programme checklist)
 """
-import io
 import re
 
 import numpy as np
 import pandas as pd
 
-KBTU_PER_KWH = 3.412
-SQFT_PER_SQM = 10.7639
-RATCHET_WINDOW = 11
+import energy_core as EC
 
-
-def _num(x):
-    return pd.to_numeric(x, errors="coerce")
+KB_AS_OF = "December 2026"
+GUIDE_YEAR = 2021          # the guide predates later rate changes; rule statements below say to confirm them
 
 
 def _f(v, default=np.nan):
-    try:
-        v = float(v)
-        return v if np.isfinite(v) else default
-    except (TypeError, ValueError):
-        return default
+    return EC._f(v, default)
 
 
-# ------------------------------------------------------------ demand and ratchet
-def billing_demand(recorded, ratchet_pct=0.0, min_kw=0.0, window=RATCHET_WINDOW, history_floor=None):
-    """Billing demand for each month. `recorded` is chronological. The ratchet looks at the previous `window`
-    months of recorded demand in the list; `history_floor` (optional list, same length) overrides it so a
-    what-if can keep the OLD ratchet while recorded demand falls."""
-    rec = [_f(x, 0.0) for x in recorded]
-    out = []
-    for i, r in enumerate(rec):
-        if history_floor is not None:
-            floor = history_floor[i]
-        else:
-            prior = rec[max(0, i - window):i]
-            floor = ratchet_pct / 100.0 * max(prior) if (prior and ratchet_pct) else 0.0
-        out.append(max(r, floor, min_kw))
-    return out
+# =========================================================================================================
+# 1. Rider and line-item classification
+# =========================================================================================================
+# Each rule: (regex on the lower-case label, app column, basis, plain-language meaning). First match wins, so the more
+# specific rules come first. `basis` says what the charge is multiplied by, which is what decides whether saving a kWh
+# or a kW removes it: 'kW' lines fall with demand, 'kWh' lines fall with energy, 'fixed' lines do neither.
+_RULES = [
+    (r"late (payment )?(fee|charge)|insufficient funds|returned (check|payment)", "tcs", "fee",
+     "A fee for a late or failed payment. Avoidable by paying on time; a late fee of 5% is an annualised rate of about 80%."),
+    (r"power factor|\bpf\b|reactive", "pf_adjustment", "kW",
+     "Power-factor penalty. It is rarely printed as its own line, so it may hide inside demand charges."),
+    (r"sales tax", "tax_on_sale", "tax",
+     "State or local sales tax. Some states exempt manufacturers when at least half of a meter's energy goes to production."),
+    (r"franchise|gross receipts|utility tax|local tax|state tax|municipal|city tax", "duty_tax", "tax",
+     "Franchise fee or utility tax passed through on the bill."),
+    (r"\bstas\b|tax adjustment", "tcs", "adjustment", "A small tax adjustment (a credit on the sample bill)."),
+    (r"\bdsic\b|system improvement", "grid_support_charge", "percent",
+     "A percentage surcharge on base distribution lines for infrastructure replacement."),
+    (r"fuel|purchased[- ]power|power cost adjust", "fuel_adjustment", "kWh",
+     "Fuel cost recovery: changes with the utility's fuel cost, so it can move month to month."),
+    (r"demand|transmission|nuclear decom|distribution cost recovery|\bdcrf\b|\bdsc\b|capital structure|\bcsr\b|"
+     r"rate case|\brce\b|tax refund|\btrf\b|\btcrf\b|\bndc\b", "demand_charge", "kW",
+     "Billed per kW (or kVA) of BILLED demand, so it falls only when billed demand falls."),
+    (r"energy efficiency|\beecrf\b|\beea\b|\bee\b|efficiency", "grid_support_charge", "kWh",
+     "Energy-efficiency cost-recovery rider, billed per kWh."),
+    (r"renewable|public purpose|system benefit|\bredf\b|rider|surcharge", "grid_support_charge", "kWh",
+     "A rider that modifies the rate for a stated purpose."),
+    (r"energy distribution|delivery|distribution", "wheeling_charge", "kWh",
+     "Delivery (poles and wires) charge billed per kWh."),
+    (r"energy charge|generation|supply|commodity|\brep\b|energy cost", "energy_charge", "kWh",
+     "Energy (supply or generation) charge billed per kWh, often in blocks or time-of-use periods."),
+    (r"customer|service charge|metering|meter|basic|facilities|fixed|base charge", "fixed_charge", "fixed",
+     "Fixed monthly charge per meter or account; it falls only by having fewer meters or the right rate class."),
+]
+_REFUND = re.compile(r"refund|credit|rebate|discount")
+
+# Rider names the guide lists, for the report and the assistant
+RIDERS = [
+    ("Transmission Cost Recovery Factor (TCRF)", "kW"), ("Renewable Energy Development Fund", "kWh"),
+    ("Nuclear Decommissioning Charge (NDC)", "kW"), ("Energy Efficiency Cost Recovery Factor (EECRF)", "kWh"),
+    ("Fuel Cost Recovery Factor", "kWh"), ("Distribution Cost Recovery Factor (DCRF)", "kW"),
+    ("Distribution System Charge (DSC)", "kW"), ("Rate Case Expense Surcharge (RCE)", "kW"),
+    ("Capital Structure Refund (CSR), a refund", "kW"), ("Tax Refund Factor (TRF), a refund", "kW"),
+    ("Competitive Meter Credit (CMC), a credit", "fixed"),
+]
 
 
-def demand_kpis(u):
-    """Demand-charge picture from the monthly bills. Returns dict(ok, table, ...)."""
-    d = u[u["max_demand_kva"].notna()].copy() if "max_demand_kva" in u.columns else pd.DataFrame()
-    if d.empty:
-        return {"ok": False, "msg": "No demand readings in the bills. Enter the recorded demand (kW) for each month."}
-    d = d.sort_values("month")
-    hours = d["days"] * 24 if "days" in d.columns else 730.0
-    d["avg_kw"] = d["units"] / hours
-    d["load_factor"] = d["avg_kw"] / d["max_demand_kva"] * 100
-    bill_kw = d["billed_demand"].fillna(d["max_demand_kva"]) if "billed_demand" in d.columns else d["max_demand_kva"]
-    d["billed_kw"] = bill_kw
-    out = {"ok": True, "n": len(d), "peak": float(d["max_demand_kva"].max()),
-           "avg_load_factor": float(d["load_factor"].mean())}
-    dc = d[d["demand_charge"].notna() & d["cost"].notna()] if "demand_charge" in d.columns else d.iloc[0:0]
-    if len(dc) and dc["cost"].sum() > 0:
-        out["demand_share"] = float(dc["demand_charge"].sum() / dc["cost"].sum() * 100)
-        out["demand_charge_year"] = float(dc["demand_charge"].mean() * 12)
-        kw_sum = float(dc["billed_kw"].sum())
-        if kw_sum > 0:
-            out["eff_rate"] = float(dc["demand_charge"].sum() / kw_sum)
-    ec = d[d["energy_charge"].notna() & (d["units"] > 0)] if "energy_charge" in d.columns else d.iloc[0:0]
-    if len(ec):
-        out["energy_only_rate"] = float(ec["energy_charge"].sum() / ec["units"].sum())
-    allin = d[d["cost"].notna() & (d["units"] > 0)]
-    if len(allin):
-        out["all_in_rate"] = float(allin["cost"].sum() / allin["units"].sum())
-    tcols = ["month", "units", "max_demand_kva", "billed_kw", "load_factor"]
-    if "demand_charge" in d.columns:
-        tcols.append("demand_charge")
-    out["table"] = d[tcols].rename(columns={"units": "kWh", "max_demand_kva": "recorded_kW"})
-    return out
+def classify_line(label):
+    """What a bill line is. Returns {'column', 'basis', 'refund', 'meaning'}; column is None when nothing matches
+    (the preparer should assign it). 'refund' is a hint that the amount is normally a credit (negative)."""
+    t = str(label or "").lower()
+    for rx, col, basis, meaning in _RULES:
+        if re.search(rx, t):
+            return {"column": col, "basis": basis, "refund": bool(_REFUND.search(t)), "meaning": meaning}
+    return {"column": None, "basis": "unknown", "refund": bool(_REFUND.search(t)),
+            "meaning": "Not recognised: assign it to a column by hand."}
 
 
-def peak_shave_table(u, rate, ratchet_pct=0.0, min_kw=0.0, cuts_pct=(5, 10, 15, 20, 30)):
-    """Yearly saving from cutting recorded demand by a % in every month.
-    first_year keeps the old ratchet floor (past peaks still count); steady_state lets the ratchet reset."""
-    d = u[u["max_demand_kva"].notna()].sort_values("month")
-    if d.empty or not rate or rate <= 0:
-        return pd.DataFrame()
-    rec = list(d["max_demand_kva"].astype(float))
-    base = billing_demand(rec, ratchet_pct, min_kw)
-    old_floor = [max(0.0, b - 0.0) for b in base]
-    old_floor = [(ratchet_pct / 100.0 * max(rec[max(0, i - RATCHET_WINDOW):i]) if (i > 0 and ratchet_pct) else 0.0)
-                 for i in range(len(rec))]
+def normalize_bill_lines(lines):
+    """[(label, amount)] -> ({app column: total}, [unrecognised labels]). Amounts are taken as printed, so credits and
+    refunds must already be negative."""
+    out, unknown = {}, []
+    for label, amount in lines:
+        c = classify_line(label)["column"]
+        if c is None:
+            unknown.append(label)
+            continue
+        out[c] = out.get(c, 0.0) + _f(amount, 0.0)
+    return out, unknown
+
+
+# =========================================================================================================
+# 2. Demand: ratchets, coincident peak, minimum demand
+# =========================================================================================================
+RATCHET_RANGE = (70, 80)     # the guide: "usually 70%-80% of the peak demand from the past 11 months"
+CP_MONTHS = "June to September"
+CP_WINDOW = "weekday afternoons, generally between 1 p.m. and 5 p.m."
+
+
+def detect_ratchet(recorded, billed, adjusted=None, tol=0.005):
+    """Spot a ratchet or minimum-demand clause from the bills. The guide's test: a billed demand that is the SAME on
+    several bills while the recorded demand is lower. Returns {'found', 'kind', 'floor', 'months' (indices),
+    'implied_pct'}. kind is 'ratchet' for a run that ends, 'minimum or contract demand' when billed demand never moves
+    in 6 or more months. implied_pct is the floor as a % of the highest earlier (PF-adjusted) demand in the data, or
+    None when the peak that set it lies before the first bill (then ask for the earlier bills)."""
+    rec = np.array([_f(x, 0.0) for x in recorded], dtype=float)
+    bil = np.array([_f(x, np.nan) for x in billed], dtype=float)
+    adj = rec if adjusted is None else np.array([_f(x, 0.0) for x in adjusted], dtype=float)
+    best = None
+    i = 0
+    while i < len(bil):
+        if not np.isfinite(bil[i]) or bil[i] <= max(rec[i], adj[i]) * 1.01:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(bil) and np.isfinite(bil[j + 1]) and abs(bil[j + 1] - bil[i]) <= tol * bil[i] \
+                and bil[j + 1] > max(rec[j + 1], adj[j + 1]) * 1.01:
+            j += 1
+        if j > i and (best is None or (j - i) > (best[1] - best[0])):
+            best = (i, j)
+        i = j + 1
+    if best is None:
+        return {"found": False, "kind": "", "floor": None, "months": [], "implied_pct": None}
+    a, b = best
+    floor = float(bil[a])
+    prior = adj[:a]
+    implied = float(floor / prior.max() * 100) if len(prior) and prior.max() > 0 else None
+    n = len(bil)
+    kind = "minimum or contract demand" if (b - a + 1) >= 6 and (b - a + 1) >= 0.8 * n else "ratchet"
+    return {"found": True, "kind": kind, "floor": floor, "months": list(range(a, b + 1)), "implied_pct": implied}
+
+
+def ratchet_penalty_table(recorded, pf, pf_required, ratchet_pct, rate, history_before=(), min_demand=0.0, months=None):
+    """What the ratchet (or minimum) added to each bill: the kW billed above the PF-adjusted demand, at the demand rate.
+    The ratchet floor runs on PF-adjusted demand (the guide's worked example), so a power-factor penalty lifts it too."""
+    s = EC.billed_demand_series(recorded, pf, pf_required, ratchet_pct, min_demand, history_before=history_before)
+    s["extra_kw"] = (s["billed"] - s["adjusted"]).clip(lower=0)
+    s["extra_cost"] = s["extra_kw"] * _f(rate, 0.0)
+    if months is not None:
+        s.insert(0, "month", list(months))
+    return s
+
+
+def ratchet_after_cut(actual_peak_kw, pf, pf_required, ratchet_pct, cut_pct):
+    """New ratchet floor after trimming a demand spike by cut_pct. Guide: (575 kW x 95%) x 0.95/0.84 x 0.8 = 494 kW."""
+    cut = actual_peak_kw * (1 - _f(cut_pct, 0.0) / 100.0)
+    return EC.pf_adjusted_demand(cut, pf, pf_required) * ratchet_pct / 100.0
+
+
+def fourcp_demand(readings):
+    """Four-coincident-peak demand: the plant's demand in the 15-minute window of the grid's peak in each of the four
+    peak months (usually June to September), averaged and used for the next calendar year. Guide example: 379, 427, 393
+    and 401 kW give 400 kW. The grid's peak hour is not known ahead, so utilities may offer 4CP warning programmes."""
+    v = [_f(x) for x in readings]
+    v = [x for x in v if np.isfinite(x)]
+    if len(v) != 4:
+        raise ValueError("4CP needs exactly four monthly readings.")
+    return float(sum(v) / 4.0)
+
+
+def excess_billed_demand(recorded, billed, rate):
+    """Cost of kW billed above the PF-unadjusted recorded demand: months, kW and money. Use it to price a minimum-demand
+    clause (the guide's Example 5: a 4,000 kW minimum on a 1,200 kW plant)."""
+    rec = np.array([_f(x, 0.0) for x in recorded], dtype=float)
+    bil = np.array([_f(x, 0.0) for x in billed], dtype=float)
+    extra = np.clip(bil - rec, 0, None)
+    return {"extra_kw": extra, "total_cost": float(extra.sum() * _f(rate, 0.0)), "months": int((extra > 0).sum())}
+
+
+# =========================================================================================================
+# 3. Power factor
+# =========================================================================================================
+PF_NOTES = [
+    "How a power-factor penalty is billed depends on the demand basis. Billed on real power (kW) with a minimum power "
+    "factor, you are penalised only when the power factor falls below that minimum. Billed on apparent power (kVA), "
+    "any power factor below 1.0 is already costing you, even if the bill prints no penalty line.",
+    "Correct to the utility's minimum, not above it. Too much capacitance makes current lead voltage, which lowers the "
+    "power factor again and can disturb the grid. Static capacitors fix the baseload; dynamic (switched) capacitors "
+    "follow the changing load and cost more, so size the static part first.",
+    "A power-factor penalty also lifts the ratchet floor for the next 11 months, so it keeps costing money after it is fixed.",
+    "Nearly all plants run below unity because of large motors; motor windings act as inductors.",
+]
+
+
+def pf_table(recorded, pf, pf_required, rate, months=None):
+    """Month by month PF adjustment on a kW-billed demand charge (guide Equations 6 and 7):
+    adjusted = recorded x PFreq / PF (only below the threshold); penalty = rate x (adjusted - recorded).
+    Ignores the ratchet, which makes it a conservative estimate (the guide does the same)."""
     rows = []
-    for c in cuts_pct:
-        new = [r * (1 - c / 100.0) for r in rec]
-        first = billing_demand(new, ratchet_pct, min_kw, history_floor=old_floor)
-        steady = billing_demand(new, ratchet_pct, min_kw)
-        rows.append({"cut_pct": c, "avg_kw_removed": float(np.mean([r - n for r, n in zip(rec, new)])),
-                     "saving_first_year": float(np.mean([b - n for b, n in zip(base, first)]) * rate * 12),
-                     "saving_steady_state": float(np.mean([b - n for b, n in zip(base, steady)]) * rate * 12)})
-    return pd.DataFrame(rows)
+    for i, (r, p_) in enumerate(zip(recorded, pf)):
+        r = _f(r, 0.0)
+        ad = EC.pf_adjusted_demand(r, p_, pf_required)
+        rows.append({"recorded_kw": r, "pf": _f(p_), "adjusted_kw": ad, "extra_kw": ad - r,
+                     "penalty": _f(rate, 0.0) * (ad - r)})
+    t = pd.DataFrame(rows)
+    if months is not None:
+        t.insert(0, "month", list(months))
+    return t
 
 
-def battery_screen(kw_shave, hours, cost_per_kw, cost_per_kwh, demand_rate, reliability=0.8, om_pct=1.0):
-    """Peak-shaving battery: demand-charge saving only (no arbitrage, no incentives). Screening, not a design."""
-    kw_shave, hours = _f(kw_shave, 0.0), _f(hours, 0.0)
-    if kw_shave <= 0 or demand_rate <= 0:
-        return {"ok": False, "msg": "Enter the kW to shave and make sure the demand rate is known."}
-    capex = kw_shave * _f(cost_per_kw, 0.0) + kw_shave * hours * _f(cost_per_kwh, 0.0)
-    saving = kw_shave * demand_rate * 12 * reliability - capex * om_pct / 100.0
-    res = {"ok": True, "capex": capex, "saving_year": saving, "kwh": kw_shave * hours,
-           "gross_saving": kw_shave * demand_rate * 12 * reliability}
-    res["payback_years"] = capex / saving if (capex > 0 and saving > 0) else np.nan
-    return res
+def capacitor_kvar(real_kw, pf_now, pf_target):
+    """Indicative capacitor size. Confirm with a power analyser before buying."""
+    return EC.kvar_to_correct(real_kw, pf_now, pf_target)
 
 
-def demand_response(kw, payment_per_kw_year, reliability=0.8):
-    kw, pay = _f(kw, 0.0), _f(payment_per_kw_year, 0.0)
-    return {"yearly": kw * pay * reliability, "kw": kw}
+# =========================================================================================================
+# 4. Money: sales tax, marginal cost, meters
+# =========================================================================================================
+def sales_tax_exemption(tax_by_month, refund_months=24, production_share=None):
+    """Value of a manufacturer's state sales-tax exemption on electricity. Several states exempt a meter when at least
+    half of its energy goes to production (manufacturing, processing, refining; not purchasing, maintenance, testing or
+    storage). A third-party 'predominant use study' is normally needed, and some states refund up to 24 months of past
+    tax. Guide example: Texas, 2020 sales tax of 9,418.45 a year, more than 18,000 recoverable over two years.
+    Whether a state offers it, the share and the refund window are state rules: confirm with the utility and the state.
+    Returns {'annual', 'refund_up_to', 'eligible'} (eligible is 'unknown' until the production share is entered)."""
+    t = [_f(x, 0.0) for x in tax_by_month if np.isfinite(_f(x))]
+    t = [x for x in t if x > 0]
+    if not t:
+        return {"annual": 0.0, "refund_up_to": 0.0, "eligible": "no sales tax on the bills"}
+    annual = float(sum(t) / len(t) * 12)
+    elig = "unknown" if production_share is None else (
+        "meets the usual 50% test" if _f(production_share) >= 0.5 else "below the usual 50% test")
+    return {"annual": annual, "refund_up_to": annual * min(max(refund_months, 0), 24) / 12.0, "eligible": elig,
+            "months_used": len(t)}
 
 
-# ------------------------------------------------------------ time of use
-def tou_shift(u, shift_pct):
-    """Value of moving `shift_pct` of on-peak kWh to off-peak, from the bill's own period kWh and rates."""
-    need = ("on_peak_kwh", "off_peak_kwh", "on_peak_rate", "off_peak_rate")
-    if not all(c in u.columns for c in need):
-        return {"ok": False, "msg": "The bills need on-peak and off-peak kWh and rates."}
-    d = u.dropna(subset=list(need))
-    if d.empty:
-        return {"ok": False, "msg": "No bill has on-peak and off-peak kWh and rates yet."}
-    on, off = float(d["on_peak_kwh"].mean()), float(d["off_peak_kwh"].mean())
-    mid = float(d["mid_peak_kwh"].fillna(0).mean()) if "mid_peak_kwh" in d.columns else 0.0
-    ron, roff = float(d["on_peak_rate"].mean()), float(d["off_peak_rate"].mean())
-    spread = ron - roff
-    tot = on + off + mid
-    return {"ok": True, "n": len(d), "on_kwh": on, "off_kwh": off, "on_share": on / tot * 100 if tot else np.nan,
-            "on_rate": ron, "off_rate": roff, "spread": spread,
-            "saving_year": max(0.0, on * shift_pct / 100.0 * spread * 12)}
+def marginal_energy_year(rate_by_case, months_by_case, riders_per_kwh=0.0):
+    """Year-round marginal energy cost for a block rate: the rate of the block the LAST kWh falls in, weighted by how
+    many months each block applies, plus per-kWh riders. Guide Example 4: 4 months at block 1 (0.0625) and 8 at block 2
+    (0.0482) plus 0.0004 gives about 0.0534 per kWh (the guide prints 0.0530 after rounding the weights to 0.33/0.67)."""
+    m = [float(x) for x in months_by_case]
+    tot = sum(m)
+    if tot <= 0:
+        return None
+    return sum(r * w for r, w in zip(rate_by_case, m)) / tot + _f(riders_per_kwh, 0.0)
 
 
-# ------------------------------------------------------------ rate comparison
-OFFER_COLS = ["offer", "customer_charge", "energy_rate", "rider_rate", "demand_rate", "ratchet_pct", "min_kw",
-              "on_peak_rate", "off_peak_rate", "tier_kwh", "tier2_rate", "summer_months", "summer_energy_rate",
-              "summer_demand_rate"]
+def savings_value(kwh_saved, kw_saved, c_marginal, d_marginal, months=12):
+    """Value of a project at MARGINAL cost: kWh saved x marginal energy rate + kW saved x marginal demand rate x months.
+    Blended cost (total bill / kWh) lumps fixed and demand charges into a per-kWh figure, so it cannot value a demand
+    saving; use it only as a quick screen for kWh-only projects."""
+    return _f(kwh_saved, 0.0) * _f(c_marginal, 0.0) + _f(kw_saved, 0.0) * _f(d_marginal, 0.0) * months
 
 
-def _months_set(txt):
-    """'6-9', '6,7,8,9' or 'Jun-Sep' -> {6,7,8,9}. Empty -> empty set."""
-    names = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
-                                         "dec"], 1)}
-    t = str(txt or "").strip().lower()
-    if not t or t == "nan":
-        return set()
-
-    def one(x):
-        x = x.strip()
-        return int(x) if x.isdigit() else names.get(x[:3])
-    out = set()
-    for part in t.split(","):
-        if "-" in part:
-            a, b = [one(x) for x in part.split("-", 1)]
-            if a and b:
-                out |= set(range(a, b + 1)) if a <= b else set(range(a, 13)) | set(range(1, b + 1))
-        elif one(part):
-            out.add(one(part))
-    return {m for m in out if m and 1 <= m <= 12}
+def consolidation_saving(fixed_per_meter, n_meters):
+    """Fixed fees avoided by combining meters: (n - 1) x the per-meter fixed charges. Consolidation may also qualify a
+    site for a different rate class, which can help or hurt, so price both before asking the utility."""
+    return max(int(n_meters) - 1, 0) * _f(fixed_per_meter, 0.0) * 12
 
 
-def rate_compare(u, offers, tax_pct=0.0):
-    """Annual cost of the client's own usage and demand under each rate in `offers`, against what they paid.
+# =========================================================================================================
+# 5. Arithmetic seen on the Duquesne Light sample bill (Pennsylvania, multi-meter, split supply)
+# =========================================================================================================
+def pfm_billed_kw(recorded_kw, pfm):
+    """Some utilities (the sample bill) print a power-factor multiplier (PFM) and bill 'Adjusted kW' = recorded kW x PFM.
+    Sample: 76.08 kW x 1.0918 = 83.06 kW. The utility's own PFM table is not on the bill; do not recompute the PFM."""
+    return _f(recorded_kw, 0.0) * _f(pfm, 1.0)
 
-    Modelled: customer charge, flat energy rate, a two-block tier (first `tier_kwh` per month at the energy rate, the
-    rest at `tier2_rate`), time-of-use energy (on_peak_rate / off_peak_rate applied to the bill's own on- and
-    off-peak kWh), a summer season (summer_months with its own energy and demand rate), per-kWh riders, demand
-    charges with a ratchet and a minimum, and tax.
-    NOT modelled: more than two tiers, time-of-use or seasonal demand charges, summer time-of-use rates,
-    real-time pricing, minimum bills, and taxes that apply to some lines only."""
-    d = u[(u["units"] > 0)].sort_values("month")
-    paid = d[d["cost"].notna()]
-    if d.empty or paid.empty:
-        return pd.DataFrame(), "Need months with kWh and a bill amount."
-    actual = float(paid["cost"].mean() * 12)
-    rec = list(d["max_demand_kva"].astype(float)) if "max_demand_kva" in d.columns and d["max_demand_kva"].notna().all() else None
-    kwh = d["units"].astype(float).values
-    mon = [int(str(m)[5:7]) for m in d["month"]]
-    on_k = d["on_peak_kwh"].astype(float).values if "on_peak_kwh" in d.columns else np.full(len(d), np.nan)
-    has_split = np.isfinite(on_k)
-    avg_share = float(np.nansum(on_k[has_split]) / kwh[has_split].sum()) if has_split.any() else np.nan
-    rows, notes = [], []
-    for _, o in offers.iterrows():
-        name = str(o.get("offer", "")).strip()
-        if not name or name.lower() == "nan":
-            continue
-        g = lambda k, dflt=0.0: _f(o.get(k), dflt)
-        cc, er, rr, dr = g("customer_charge"), g("energy_rate"), g("rider_rate"), g("demand_rate")
-        rp, mk = g("ratchet_pct"), g("min_kw")
-        onr, offr = _f(o.get("on_peak_rate")), _f(o.get("off_peak_rate"))
-        t1, t2 = g("tier_kwh"), _f(o.get("tier2_rate"))
-        summer = _months_set(o.get("summer_months"))
-        s_er, s_dr = _f(o.get("summer_energy_rate")), _f(o.get("summer_demand_rate"))
-        use_tou = np.isfinite(onr) and np.isfinite(offr)
-        if use_tou and not np.isfinite(avg_share):
-            notes.append(f"'{name}' has time-of-use rates but the bills do not split on-peak and off-peak kWh, so it "
-                         "was skipped.")
-            continue
-        if (dr > 0 or (np.isfinite(s_dr) and s_dr > 0)) and rec is None:
-            notes.append(f"'{name}' has a demand charge but some months have no recorded demand, so it was skipped.")
-            continue
-        bd = billing_demand(rec, rp, mk) if rec is not None else [0.0] * len(kwh)
-        monthly = []
-        for k, b, m, on in zip(kwh, bd, mon, on_k):
-            in_summer = m in summer
-            if use_tou:
-                share_on = (on / k) if np.isfinite(on) else avg_share
-                energy = k * (share_on * onr + (1 - share_on) * offr)
-            else:
-                base = s_er if (in_summer and np.isfinite(s_er)) else er
-                if t1 > 0 and np.isfinite(t2):
-                    energy = min(k, t1) * base + max(k - t1, 0.0) * t2
+
+def demand_over_threshold(adjusted_kw, free_kw):
+    """On the sample bill the demand-distribution charge applies to adjusted kW minus 5 kW (83.0641 -> 78.0641 kW and
+    8.7640 -> 3.7640 kW). Utility-specific: read the threshold from the rate schedule, do not assume 5."""
+    return max(_f(adjusted_kw, 0.0) - _f(free_kw, 0.0), 0.0)
+
+
+def percent_rider(base_amounts, pct):
+    """A percentage surcharge on a set of lines. The sample bill's 3.84% DSIC applies to the customer, demand-distribution,
+    energy-distribution, energy-efficiency and smart-meter lines (not to the tax adjustment). Which lines a percentage
+    rider covers is written in the tariff."""
+    return sum(_f(x, 0.0) for x in base_amounts) * _f(pct, 0.0) / 100.0
+
+
+def reconcile_sum(parts, stated_total, tol=0.011):
+    """(ok, difference). Use it to check that the line items add to a printed subtotal, as the sample bill's summary does:
+    DLC charges 826.86 + supply charges 959.18 = amount due 1,786.04."""
+    s = sum(_f(x, 0.0) for x in parts)
+    return abs(s - _f(stated_total, 0.0)) <= tol, s - _f(stated_total, 0.0)
+
+
+# =========================================================================================================
+# 6. Rate structures
+# =========================================================================================================
+def compare_structures(structures, kwh, actual_kw, pf=None, history_adjusted=()):
+    """Cost of the SAME month of use under several rate structures (energy_core.bill_cost format), cheapest first.
+    Guide Example 5: leaving an old production floor on a Large General Service rate (4,000 kW minimum) instead of
+    General Service costs about 39,800 in a month at 1,200 kW and 480,000 kWh."""
+    rows = []
+    for name, s in structures.items():
+        r = EC.bill_cost(s, kwh, actual_kw, pf, history_adjusted)
+        rows.append({"rate": name, "total": r["total"], "billed_demand": r["billed_demand"],
+                     "binding": r["binding"], "marginal_kwh": r["marginal_kwh"], "marginal_kw": r["marginal_kw"]})
+    t = pd.DataFrame(rows).sort_values("total").reset_index(drop=True)
+    if len(t):
+        t["vs_cheapest"] = t["total"] - t["total"].iloc[0]
+    return t
+
+
+# The guide's worked example (Fine Factories Incorporated, Dallas, Texas, March 2020). An ILLUSTRATION, not a tariff.
+GUIDE_EXAMPLE = {
+    "title": "DOE/ORNL guide example: Fine Factories, Texas, March 2020 (illustration only)",
+    "structure": {
+        "fixed": [{"name": "Customer charge", "amount": 9.25}, {"name": "Metering fee", "amount": 30.82},
+                  {"name": "Competitive meter credit", "amount": -1.72}],
+        "blocks": [],
+        "per_kwh": [{"name": "Retail energy", "rate": 0.063}, {"name": "EECRF", "rate": 0.000348}],
+        "per_kw": [{"name": "Capital structure refund", "rate": -0.103036},
+                   {"name": "Distribution cost recovery", "rate": 0.266647},
+                   {"name": "Distribution system charge", "rate": 4.49733},
+                   {"name": "Nuclear decommissioning", "rate": 0.053},
+                   {"name": "Rate case expense", "rate": 0.011057},
+                   {"name": "Tax refund factor", "rate": -1.692637},
+                   {"name": "Transmission cost recovery", "rate": 3.859794}],
+        "pf_basis": "kW", "pf_required": 0.95, "ratchet_pct": 80, "min_demand": 0, "tax_pct": 7.0},
+    "kwh": 99633, "actual_kw": 451, "pf": 0.84, "history_adjusted": [300] * 8 + [650] + [300] * 3,
+    "printed_total": 10629.19,
+}
+
+
+# =========================================================================================================
+# 7. Hook for recommendations.py (US branch)
+# =========================================================================================================
+def _pf_val(x):
+    x = _f(x)
+    return x / 100.0 if np.isfinite(x) and x > 1.5 else x
+
+
+def us_actions(res, df, p, add):
+    """Adds US recommendations built from the guide. `add` is recommendations.add_recommendations' helper:
+    add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag='CHECK', basis='bill').
+    Needs, from the preparer's tariff inputs: p['demand_rate'] (or read from the bill) and, for power factor, p['pf_required']
+    (the utility's minimum power factor; 0 or blank = not entered). Nothing is guessed."""
+    d = df.sort_values("month").reset_index(drop=True)
+    hints = res.setdefault("hints", [])
+    asm = res.setdefault("assumptions", [])
+    A = res["actions"]
+    rate = float(p.get("demand_rate") or 0)
+    req = float(p.get("pf_required") or 0)
+    dunit = str(p.get("demand_unit") or "kW")
+    have_d = "max_demand_kva" in d.columns and d["max_demand_kva"].notna().any()
+
+    # ---- power factor ------------------------------------------------------------------------------------
+    pfd = d[d["max_demand_kva"].notna() & d["power_factor"].notna()].copy() if have_d else d.iloc[0:0]
+    if len(pfd):
+        pfd["pf"] = pfd["power_factor"].map(_pf_val)
+        pfd = pfd[(pfd["pf"] > 0) & (pfd["pf"] <= 1)]
+    if len(pfd):
+        low = float(pfd["pf"].min())
+        if rate > 0 and dunit == "kW" and req > 0:
+            t = pf_table(pfd["max_demand_kva"], pfd["pf"], req, rate, pfd["month"])
+            pen = float(t["penalty"].sum())
+            if pen > 0.5:
+                annual = pen / len(t) * 12
+                w = pfd.loc[pfd["pf"].idxmin()]
+                kvar = capacitor_kvar(float(w["max_demand_kva"]), float(w["pf"]), req)
+                A[:] = [a for a in A if not a["title"].startswith("Raise the power factor")]
+                res["kpi"]["kvar"], res["kpi"]["pf_pen"] = float(kvar), pen
+                add("Correct power factor to the utility's minimum (capacitor bank)",
+                    f"Power factor was below {req:.2f} in {int((t['penalty'] > 0).sum())} of {len(t)} month(s), lowest "
+                    f"{low:.2f}. Billed demand was lifted by up to {float(t['extra_kw'].max()):.0f} kW, which cost about "
+                    f"{pen:,.0f} in the {len(t)} month(s) read. About {kvar:.0f} kVAr of capacitors would reach {req:.2f} at the "
+                    "worst month. The penalty is usually not printed on the bill; it sits inside the demand charge.",
+                    "Medium", "annual", annual, annual,
+                    f"if the same penalty continues; minimum power factor {req:.2f} entered by the preparer",
+                    None,
+                    f"Adjusted demand = recorded kW x {req:.2f} / power factor when the power factor is below {req:.2f}. "
+                    f"Penalty = demand rate ({rate:g}) x (adjusted - recorded) summed over {len(t)} month(s) and scaled to 12. "
+                    "The ratchet is ignored, which understates the penalty in months where a ratchet binds.",
+                    "Confirm the sizing with a power analyser and decide static versus switched capacitors; do not "
+                    "over-correct.", basis="bill")
+                asm.append(f"Power factor: the utility's minimum power factor of {req:.2f} was entered by the preparer; "
+                           "demand is billed on kW. Savings ignore the ratchet (conservative).")
+        elif dunit == "kVA" and rate > 0:
+            pen = 0.0
+            for _, r in pfd.iterrows():
+                bd = _f(r.get("billed_demand"))
+                bd = bd if bd > 0 else float(r["max_demand_kva"])
+                pen += EC.pf_penalty_kva_billed(bd, r["pf"], rate)
+            if pen > 0.5:
+                annual = pen / len(pfd) * 12
+                A[:] = [a for a in A if not a["title"].startswith("Raise the power factor")]
+                add("Raise the power factor (demand is billed in kVA)",
+                    f"Demand is billed in kVA, so any power factor below 1.0 is already in the demand charge, even with no "
+                    f"penalty line. At the average power factor of {float(pfd['pf'].mean()):.2f} about {pen:,.0f} of demand "
+                    f"charges over {len(pfd)} month(s) pays for reactive power.",
+                    "Medium", "annual", 0.0, annual, "upper end assumes the power factor reaches 1.0; a realistic target is lower",
+                    None,
+                    f"Extra kVA = billed demand x (1 - power factor), at {rate:g} per kVA, averaged over {len(pfd)} month(s) and "
+                    "multiplied by 12.", "Size capacitors to the utility's target, not to 1.0.", basis="bill")
+        elif low < 0.95:
+            hints.append(f"Power factor fell to {low:.2f}. Enter the utility's minimum power factor and the demand charge rate "
+                         "under 'Tariff details' to price a power-factor penalty. The penalty is rarely printed on US bills.")
+
+    # ---- ratchet or minimum demand ----------------------------------------------------------------------------
+    if have_d and "billed_demand" in d.columns:
+        z = d[d["max_demand_kva"].notna() & d["billed_demand"].notna()]
+        if len(z) >= 3:
+            adj = [EC.pf_adjusted_demand(r, _pf_val(q), req) if req > 0 else r
+                   for r, q in zip(z["max_demand_kva"], z["power_factor"] if "power_factor" in z.columns else [np.nan] * len(z))]
+            det = detect_ratchet(z["max_demand_kva"], z["billed_demand"], adj)
+            if det["found"]:
+                ex = excess_billed_demand(adj, z["billed_demand"], rate) if rate > 0 else None
+                mn = [z["month"].iloc[i] for i in det["months"]]
+                imp = (f" That is about {det['implied_pct']:.0f}% of an earlier peak in these bills (ratchets are usually "
+                       f"{RATCHET_RANGE[0]}% to {RATCHET_RANGE[1]}% of the highest demand in the previous 11 months)."
+                       if det["implied_pct"] else
+                       f" The peak that set it is before the first bill supplied; ratchets are usually {RATCHET_RANGE[0]}% to "
+                       f"{RATCHET_RANGE[1]}% of the highest demand in the previous 11 months. Add earlier bills to find it.")
+                if det["kind"] == "ratchet":
+                    why = (f"Billed demand stayed at {det['floor']:,.0f} {dunit} from {mn[0]} to {mn[-1]} while recorded demand was "
+                           f"lower, which is the signature of a ratchet clause.{imp} One demand spike can set the charge for "
+                           "up to 11 months, so keep large machines from starting together.")
+                    if ex and ex["total_cost"] > 0.5:
+                        add("Prevent the demand spikes that set the ratchet (stagger starts, startup procedures)",
+                            why + f" The ratchet added about {ex['total_cost']:,.0f} to those {ex['months']} bill(s).",
+                            "Medium", "oneoff", 0.0, ex["total_cost"],
+                            "paid because of the ratchet in the months read; avoidable only by preventing the spike",
+                            None,
+                            f"Extra billed kW (billed minus PF-adjusted recorded) x the demand rate of {rate:g} over the months "
+                            "where billed demand stayed flat. Motor soft starters and VFDs do not help much here: a start-up "
+                            "inrush lasts seconds and averages out in a 15-minute demand window.",
+                            "Confirm the clause and its percentage in the rate schedule.", basis="bill")
+                    else:
+                        hints.append(why)
                 else:
-                    energy = k * base
-            drate = s_dr if (in_summer and np.isfinite(s_dr)) else dr
-            monthly.append((cc + energy + rr * k + drate * b) * (1 + tax_pct / 100.0))
-        annual = float(np.mean(monthly) * 12)
-        feats = [x for x, on_ in (("time-of-use", use_tou), ("tier", t1 > 0 and np.isfinite(t2)),
-                                  ("summer", bool(summer)), ("ratchet", rp > 0)) if on_]
-        rows.append({"rate": name, "modelled_annual_cost": annual, "vs_actual_paid": actual - annual,
-                     "months_used": len(monthly), "features_modelled": ", ".join(feats) or "flat"})
-    out = pd.DataFrame(rows)
-    if len(out):
-        out.attrs["actual_annual"] = actual
-    return out, " ".join(notes)
+                    why = (f"Billed demand was {det['floor']:,.0f} {dunit} in the months read, whatever the recorded demand. "
+                           "That points to a minimum billed demand or a contract demand, often found on large general-service "
+                           "rates. After new meters, new equipment or a changed layout, check that each meter is still on the "
+                           "right rate class.")
+                    if ex and ex["total_cost"] > 0.5 and ex["months"]:
+                        annual = ex["total_cost"] / len(z) * 12
+                        add("Check the rate class: billed demand is held at a minimum",
+                            why + f" About {ex['total_cost']:,.0f} was billed for kW above the recorded demand in {len(z)} month(s).",
+                            "Low", "annual", 0.0, annual,
+                            "only if a lower rate class or contract demand fits; the other class's energy rate may be higher",
+                            None,
+                            "kW billed above PF-adjusted recorded demand, at the demand rate, scaled to 12 months. The guide's "
+                            "Example 5 shows a mis-assigned class costing about 39,800 in a single month.",
+                            "Price the alternative class on the same usage before asking for a change (see the rate comparison "
+                            "tool); small general-service classes usually have higher per-kWh energy rates.", basis="bill")
+                    else:
+                        hints.append(why)
+
+    # ---- sales-tax exemption for manufacturers ---------------------------------------------------------------
+    from markets import is_factory                      # imported here so markets can import this module
+    if is_factory(p.get("site_type")) and "tax_on_sale" in d.columns:
+        st = sales_tax_exemption(d["tax_on_sale"].tolist())
+        if st["annual"] > 0:
+            n = st["months_used"]
+            add("Claim the state sales-tax exemption for manufacturing use of electricity",
+                f"The bills carry sales tax (about {st['annual']:,.0f} a year, from {n} bill(s)). Many states exempt a "
+                "manufacturer's electricity when at least half the energy on a meter goes to production (manufacturing, "
+                "processing, refining; not purchasing, maintenance, testing or storage). Some refund up to 24 months of "
+                f"tax already paid, which would be up to about {st['refund_up_to']:,.0f}.",
+                "Low", "annual", 0.0, st["annual"],
+                "only if the state offers the exemption and a predominant-use study shows the meter qualifies",
+                None,
+                "Sales tax on the bills averaged over the months supplied and scaled to 12; the one-off refund is two years "
+                "of that. A third-party predominant-use study is normally required. Which states exempt, the production "
+                "share and the refund window are state rules.",
+                "Ask the utility and the state revenue department whether the exemption exists here, and for the form.",
+                basis="bill")
+
+    # ---- cost basis note --------------------------------------------------------------------------------------
+    t = res.get("totals", {})
+    if t.get("units") and t.get("spend") and "demand_charge" in d.columns and d["demand_charge"].notna().any():
+        hints.append(f"Cost per kWh on the bills is {t['spend'] / t['units']:.3f}. This blended figure includes demand and fixed "
+                     "charges, so use it only to screen projects that save kWh. A project that cuts kW is worth the demand "
+                     "rate per kW per month, and a kWh saved is worth only the energy and per-kWh rider rates (the marginal cost).")
+    asm.append("US bills can come from two companies in a deregulated market (the energy provider and the delivery utility). "
+               "Take kWh from the utility's bill, because the energy provider's figure includes grid losses, and add both bills "
+               "for the all-in cost.")
 
 
-# ------------------------------------------------------------ solar and net metering
-def solar_netmetering(kwp, yield_kwh_per_kwp, cost_per_kwp, self_use_pct, import_value, export_credit,
-                      incentive_pct=0.0, om_per_kwp_year=0.0, degradation_pct=0.5, life=25):
-    kwp, yld = _f(kwp, 0.0), _f(yield_kwh_per_kwp, 0.0)
-    if kwp <= 0 or yld <= 0:
-        return {"ok": False, "msg": "Enter the system size and the yearly yield per kW."}
-    gen = kwp * yld
-    s = min(max(self_use_pct, 0.0), 100.0) / 100.0
-    year1 = gen * s * import_value + gen * (1 - s) * export_credit - kwp * om_per_kwp_year
-    capex = kwp * _f(cost_per_kwp, 0.0)
-    net = capex * (1 - incentive_pct / 100.0)
-    life_total = sum(year1 * (1 - degradation_pct / 100.0) ** y for y in range(int(life)))
-    return {"ok": True, "gen": gen, "self_kwh": gen * s, "export_kwh": gen * (1 - s), "year1": year1,
-            "capex": capex, "net_capex": net, "payback_years": net / year1 if (net > 0 and year1 > 0) else np.nan,
-            "lifetime_saving": life_total - net if net > 0 else life_total}
+# =========================================================================================================
+# 8. Bill-reading rules (appended to the US reader prompt in markets.py)
+# =========================================================================================================
+US_READER_RULES = """US-specific reading rules:
+- Several meters or service agreements on one bill: report the account totals (kWh, kW, charges) and ignore the per-meter detail.
+- Deregulated states: a bill may show both the delivery utility and an energy supplier. Use the utility's kWh (the supplier's
+  kWh is larger because it includes grid losses), and add the supplier's charges to the energy charge.
+- Meter energy = (present reading - prior reading) x meter multiplier. If a multiplier is printed, "kwh" is the multiplied figure.
+- Demand: max_demand is the ACTUAL (recorded) demand; billed_demand is the BILLED demand, which may be higher because of a
+  ratchet, a minimum demand or a power-factor adjustment. A line called "Adjusted kW" or "Billed Demand" is billed_demand.
+- Put each rider in its own bucket: per-kW riders (transmission, distribution, nuclear decommissioning and so on) add to
+  demand_charge; per-kWh riders (energy efficiency, renewable fund) add to grid_support_charge; fuel cost recovery goes to
+  fuel_adjustment. Refund and credit riders are NEGATIVE. A "TDSP pass-through" or "delivery charges" lump with no breakdown goes
+  to wheeling_charge.
+- Sales tax goes to tax_on_sale; franchise, gross receipts and utility taxes go to duty_tax. A late payment fee goes to tcs.
+- power_factor is the printed PF (a number up to 1, not a percent) or null. Do not calculate it unless the bill prints kWh and kVARh.
+- A power-factor penalty is often not printed as a line; leave pf_adjustment null unless the bill prints one."""
 
 
-# ------------------------------------------------------------ benchmarking
-def eui(annual_kwh, area, area_unit="sq ft", annual_cost=None, ref_kbtu_per_sqft=0.0):
-    """Electricity-only energy use intensity. kBtu per sq ft per year is the US convention; kWh per sq m is global."""
-    if not annual_kwh or not area or area <= 0:
-        return {"ok": False, "msg": "Enter the floor area."}
-    sqft = area * (SQFT_PER_SQM if str(area_unit).startswith("sq m") else 1.0)
-    sqm = sqft / SQFT_PER_SQM
-    out = {"ok": True, "kbtu_per_sqft": annual_kwh * KBTU_PER_KWH / sqft, "kwh_per_sqm": annual_kwh / sqm,
-           "kwh_per_sqft": annual_kwh / sqft}
-    if annual_cost:
-        out["cost_per_sqft"] = annual_cost / sqft
-    if ref_kbtu_per_sqft and ref_kbtu_per_sqft > 0:
-        out["vs_ref_pct"] = (out["kbtu_per_sqft"] / ref_kbtu_per_sqft - 1) * 100
-        out["excess_kwh"] = max(0.0, (out["kbtu_per_sqft"] - ref_kbtu_per_sqft) * sqft / KBTU_PER_KWH)
-    return out
-
-
-def portfolio_manager_rows(df):
-    """Monthly electricity rows in the column ORDER of ENERGY STAR Portfolio Manager's single-meter spreadsheet:
-    Start Date, End Date, Usage/Quantity, Cost (optional), Estimation. Portfolio Manager says its own downloaded
-    template must not be reformatted, and the units (kWh (thousand Watt-hours)) are set on the meter, not in the
-    file. So these rows are meant to be PASTED as values into that template, not uploaded as this file."""
-    rows = []
-    for _, r in df.sort_values("month").iterrows():
-        kwh = _f(r.get("kwh"))
-        if not kwh > 0:
-            kwh = _f(r.get("units"))
-        if not kwh > 0:
-            continue
-        p = pd.Period(r["month"])
-        cost = _f(r.get("amount"), _f(r.get("gross_amount")))
-        rows.append({"Start Date": p.start_time.strftime("%m/%d/%Y"), "End Date": p.end_time.strftime("%m/%d/%Y"),
-                     "Usage/Quantity": round(kwh, 1), "Cost": round(cost, 2) if np.isfinite(cost) else None,
-                     "Estimation": "No"})
-    return pd.DataFrame(rows)
-
-
-# ------------------------------------------------------------ bill audit
-ENERGY_PARTS = ("energy_charge", "fixed_charge", "demand_charge", "wheeling_charge", "tod_charge", "fuel_adjustment",
-                "grid_support_charge", "excess_demand", "pf_adjustment", "tcs")
-
-
-def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_total=0.01):
-    """Arithmetic checks on each bill, the kind a utility-bill auditor runs before claiming a refund.
-    Returns a list of dicts: level (RED/AMBER/INFO), month, msg. Every message says what to check."""
-    out = []
-    for _, r in df.sort_values("month").iterrows():
-        m = r["month"]
-        g = lambda k: _f(r.get(k))
-        kwh, ec, er = g("kwh"), g("energy_charge"), g("energy_rate")
-        if not kwh > 0:
-            kwh = g("units")
-        if ec > 0 and er > 0 and kwh > 0:
-            exp = er * kwh
-            diff = (ec - exp) / exp
-            if abs(diff) > tol_energy:
-                out.append(dict(level="AMBER", month=m, msg=(
-                    f"Energy charge {ec:,.0f} is {diff:+.0%} against {er:g} x {kwh:,.0f} kWh = {exp:,.0f}. Tiers, "
-                    "seasons or time-of-use periods can explain this; if the rate schedule has a single rate, ask "
-                    "the utility to explain it.")))
-        dc, dr = g("demand_charge"), g("demand_rate")
-        bd = g("billed_demand")
-        rec = g("max_demand_kva") if "max_demand_kva" in r.index else g("max_demand")
-        base = bd if bd > 0 else rec
-        if dc > 0 and dr > 0 and base > 0:
-            exp = dr * base
-            diff = (dc - exp) / exp
-            if abs(diff) > tol_demand:
-                out.append(dict(level="RED" if diff > 0 else "AMBER", month=m, msg=(
-                    f"Demand charge {dc:,.0f} is {diff:+.0%} against {dr:g} x {base:,.1f} = {exp:,.0f}. Check the "
-                    "billing demand, the rate, and any seasonal or tiered demand rates.")))
-        if bd > 0 and rec > 0:
-            if bd < rec * 0.99:
-                out.append(dict(level="AMBER", month=m, msg=(
-                    f"Billed demand {bd:,.1f} is below recorded demand {rec:,.1f}. This is unusual; check which "
-                    "reading is which, or whether a demand cap or special contract applies.")))
-            elif bd > rec * 1.05:
-                out.append(dict(level="INFO", month=m, msg=(
-                    f"Billed demand {bd:,.1f} is above recorded demand {rec:,.1f}. A ratchet or minimum-demand clause "
-                    "may explain it; confirm that your rate schedule has such a clause and that the earlier peak it "
-                    "refers to is real.")))
-        tot = g("gross_amount") if np.isfinite(g("gross_amount")) else g("total_current_charges")
-        parts = [g(k) for k in list(items) if np.isfinite(g(k))]
-        if np.isfinite(tot) and tot > 0 and len(parts) >= 3:
-            s = sum(parts)
-            if abs(s - tot) / tot > tol_total:
-                out.append(dict(level="AMBER", month=m, msg=(
-                    f"The line items add to {s:,.0f} but the bill's total is {tot:,.0f} ({(s - tot) / tot:+.1%}). "
-                    "A line item was missed, mis-read, or the bill has an adjustment we did not capture.")))
-        pf, pfa = g("power_factor"), g("pf_adjustment")
-        pf = pf / 100 if pf > 1.5 else pf
-        if 0 < pf < pf_floor and not (np.isfinite(pfa) and pfa != 0):
-            out.append(dict(level="INFO", month=m, msg=(
-                f"Power factor was {pf:.2f} and no power-factor adjustment was billed. Check whether your rate has a "
-                "power-factor clause; if it does, a penalty may be coming, and if it does not, low power factor can "
-                "still raise kVA-based demand.")))
-    # month-on-month energy price jumps
-    d = df.sort_values("month")
-    rate = (d["energy_charge"] / d["kwh"].where(d["kwh"] > 0, d["units"])) if "energy_charge" in d.columns else None
-    if rate is not None and rate.notna().sum() >= 2:
-        pc = rate.pct_change()
-        for i in pc.index[pc.abs() > 0.15]:
-            out.append(dict(level="INFO", month=d.loc[i, "month"],
-                            msg=(f"Energy cost per kWh moved {pc[i]:+.0%} from the month before. Fuel adjustments, "
-                                 "seasonal rates or tier boundaries are the usual causes.")))
-    order = {"RED": 0, "AMBER": 1, "INFO": 2}
-    out.sort(key=lambda x: (order[x["level"]], x["month"]))
-    return out
-
-
-# ------------------------------------------------------------ economics
-def _irr(flows):
-    lo, hi = -0.99, 10.0
-    f = lambda r: sum(c / (1 + r) ** i for i, c in enumerate(flows))
-    if f(lo) * f(hi) > 0:
-        return np.nan
-    for _ in range(200):
-        mid = (lo + hi) / 2
-        if f(lo) * f(mid) <= 0:
-            hi = mid
-        else:
-            lo = mid
-    return (lo + hi) / 2
-
-
-def project_economics(cost, saving_year, life=15, discount_pct=7.0, escalation_pct=2.0, rebate=0.0,
-                      tax_benefit_pct=0.0, om_year=0.0):
-    """Simple payback, NPV, IRR and savings-to-investment ratio (SIR). Rebate and tax benefit reduce the net cost."""
-    cost, saving = _f(cost, 0.0), _f(saving_year, 0.0)
-    net = max(0.0, cost - _f(rebate, 0.0) - cost * tax_benefit_pct / 100.0)
-    if net <= 0 or saving <= 0:
-        return {"ok": False, "msg": "Enter a cost and a yearly saving above zero."}
-    flows = [-net] + [(saving - om_year) * (1 + escalation_pct / 100.0) ** t for t in range(int(life))]
-    r = discount_pct / 100.0
-    pv = sum(c / (1 + r) ** i for i, c in enumerate(flows) if i > 0)
-    return {"ok": True, "net_cost": net, "simple_payback_years": net / (saving - om_year) if saving > om_year else np.nan,
-            "npv": pv - net, "irr": _irr(flows), "sir": pv / net}
-
-
-# ------------------------------------------------------------ interval data (Green Button and meter exports)
-def read_interval_csv(data):
-    """Read a utility interval export (Green Button CSV or a meter download). Finds the header row even when the
-    file starts with metadata lines. Returns a DataFrame."""
-    text = data.decode("utf-8-sig", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
-    lines = text.splitlines()
-    hdr = 0
-    for i, ln in enumerate(lines[:60]):
-        low = ln.lower()
-        if ("kw" in low or "usage" in low or "value" in low or "demand" in low or "consumption" in low) and \
-                any(k in low for k in ("date", "time", "start")) and ln.count(",") >= 1:
-            hdr = i
-            break
-    return pd.read_csv(io.StringIO("\n".join(lines[hdr:])))
-
-
-def parse_interval_us(raw):
-    """-> (DataFrame[t, kw], note). Accepts kW demand columns or kWh-per-interval energy columns."""
-    d = raw.copy()
-    d.columns = [str(c).strip() for c in d.columns]
-    low = {c: c.lower() for c in d.columns}
-    tcands = [c for c in d.columns if any(k in low[c] for k in ("start", "timestamp", "date/time", "datetime"))]
-    tcands += [c for c in d.columns if any(k in low[c] for k in ("date", "time")) and c not in tcands]
-    if not tcands:
-        raise ValueError("No date/time column found.")
-    t = pd.to_datetime(d[tcands[0]], errors="coerce")
-    if tcands[0] != tcands[-1] and t.notna().mean() < 0.5 and len(tcands) > 1:
-        t = pd.to_datetime(d[tcands[0]].astype(str) + " " + d[tcands[1]].astype(str), errors="coerce")
-    kw_c = [c for c in d.columns if re.search(r"\bkw\b|demand", low[c]) and "kwh" not in low[c]]
-    kwh_c = [c for c in d.columns if "kwh" in low[c] or re.search(r"usage|consumption|value", low[c])]
-    note = ""
-    if kw_c:
-        v, note = _num(d[kw_c[0]]), f"Using '{kw_c[0]}' as kW demand."
-        kw = v
-    elif kwh_c:
-        e = _num(d[kwh_c[0]])
-        x = pd.DataFrame({"t": t, "e": e}).dropna().sort_values("t")
-        if len(x) < 3:
-            raise ValueError("Too few readings.")
-        mins = x["t"].diff().dt.total_seconds().median() / 60
-        if not mins or mins <= 0:
-            raise ValueError("Could not work out the interval length.")
-        x["kw"] = x["e"] * 60.0 / mins
-        return x[["t", "kw"]].reset_index(drop=True), (
-            f"Using '{kwh_c[0]}' as energy per {mins:.0f}-minute interval and converting it to kW.")
-    else:
-        raise ValueError("No kW or kWh column found.")
-    x = pd.DataFrame({"t": t, "kw": kw}).dropna().sort_values("t")
-    return x.reset_index(drop=True), note
-
-
-def window_demand(x, minutes=15):
-    """Average kW over the utility's demand interval (15 minutes is common; check the tariff)."""
-    if minutes <= 0 or x.empty:
-        return x
-    y = x.set_index("t")["kw"].resample(f"{int(minutes)}min").mean().dropna()
-    return y.reset_index()
-
-
-# ------------------------------------------------------------ reference text
-AUDIT_LEVELS = [
-    ("Bill-based desk review (this report)",
-     "Analysis of utility bills and any interval data. No site visit. It finds cost drivers and screening "
-     "opportunities, and tells you what to measure next."),
-    ("ASHRAE Level 1 (walk-through)",
-     "Adds a site walk-through to the bill analysis, with low-cost and no-cost measures and a list of capital "
-     "measures worth a closer look."),
-    ("ASHRAE Level 2 (energy survey and analysis)",
-     "Adds detailed end-use breakdown, measurements and engineering calculations for each measure, with costs and "
-     "savings good enough for budgeting."),
-    ("ASHRAE Level 3 (investment-grade)",
-     "Detailed analysis of capital-intensive measures, often with metering or simulation, to support a financing "
-     "decision."),
-]
-
-PROGRAM_CHECKLIST = [
-    "Utility rebates and incentive programmes (lighting, HVAC, motors and drives, compressed air, custom projects). "
-    "Many require pre-approval before purchase.",
-    "State and local incentives: search the DSIRE database (dsireusa.org) for the site's state.",
-    "Utility demand-response and curtailment programmes, and any time-of-use or interruptible rate options.",
-    "Federal tax law (as of December 2026, confirm with a tax adviser): the Section 179D deduction ends for property "
-    "whose construction begins after 30 June 2026. The Section 48E investment credit for solar and wind ends for "
-    "facilities placed in service after 31 December 2027, unless construction began by early July 2026. Other "
-    "technologies, such as storage, keep the credit with a phase-down starting after 2033. Eligibility rules and "
-    "guidance keep changing.",
-    "US DOE Industrial Assessment Centers offer no-cost energy assessments to eligible small and mid-sized "
-    "manufacturers. Check eligibility.",
-    "Financing: on-bill financing, PACE (where the local government offers it), energy-service agreements.",
-    "Benchmarking rules: some cities and states require building energy benchmarking or performance standards. "
-    "Check the site's jurisdiction.",
-    "ENERGY STAR Portfolio Manager: benchmark the building and track savings; eligible building types can earn a score.",
-    "Energy management system: ISO 50001 gives a structure for keeping savings once they are found.",
+# =========================================================================================================
+# 9. Programme checklist additions (us_tools.PROGRAM_CHECKLIST)
+# =========================================================================================================
+US_CHECKLIST = [
+    "Sales-tax exemption for manufacturers: many states exempt electricity used for production (a predominant-use study "
+    "shows at least half of a meter's energy goes to production). Some refund up to 24 months of past tax.",
+    "Rate class: after new meters, new equipment or a changed layout, check each meter is on the right rate class. A "
+    "minimum billed demand on a large general-service rate can cost far more than the energy it delivers.",
+    "Billed demand: ask whether the rate has a ratchet (often 70% to 80% of the highest demand in the previous 11 "
+    "months) or a coincident-peak (4CP) demand, and whether the utility offers 4CP warnings.",
+    "Power factor: ask for the minimum power factor and whether demand is billed on kW or kVA; the penalty is often hidden "
+    "inside the demand charge.",
+    "Late fees: pay by the received (or postmarked) date the bill states. A 5% fee is about 80% a year as an interest rate.",
+    "Meter consolidation: combining meters can remove duplicated fixed fees and may change the rate class; price both.",
+    "In a deregulated state, compare retail energy providers; fixed-price contracts give certainty but can lock in a "
+    "price when the market falls.",
+    "Net metering or export-credit structure, and whether aggregate or virtual net metering is offered (state rules differ; "
+    "see DSIRE).",
+    "Curtailment, interruptible and critical-peak rates: lower rates in exchange for reducing load on a day-ahead warning.",
+    "DOE Better Plants tools: the Energy Footprint Tool to track usage and the Energy Performance Indicator (EnPI) tool to "
+    "normalise it for production and weather.",
 ]
 
 
-# ============================================================ Streamlit layer
-US_SECTIONS = ["Bill audit (error check)", "Demand charges and peak shaving", "Time-of-use shifting",
-               "Rate schedule comparison", "Solar, net metering and storage", "Interval data (Green Button, 15-minute)",
-               "Building benchmark (EUI) and ENERGY STAR export", "Project economics and incentives",
-               "Audit scope and programme checklist"]
-
-
-def render_us_tools(res, cur="$", items=None, market="United States", area_unit="sq ft"):
-    """Streamlit UI. Stores a short summary of each tool used in res['extra_sections'] (the PDF prints them)."""
-    import streamlit as st
-    ss = st.session_state
-    store = ss.setdefault("us_sections", {})
-    u = res["usage"].sort_values("month").reset_index(drop=True)
-    params = res["params"]
-    unit = res["unit"]
-    dem_unit = "kW"
-    if "demand_unit" in u.columns and u["demand_unit"].astype(str).str.lower().eq("kva").any():
-        dem_unit = "kVA"
-    annual_kwh = float(res.get("annual_units") or (u["units"].mean() * 12 if len(u) else 0.0))
-    sec = st.selectbox("Open a tool", US_SECTIONS, key="us_section")
-
-    def keep(title, paras, table=None):
-        store[title] = {"title": title, "paras": [p for p in paras if p], "table": table}
-
-    def money(x, d=0):
-        return f"{cur}{x:,.{d}f}" if cur else f"{x:,.{d}f}"
-
-    if sec == US_SECTIONS[0]:
-        items = items or []
-        pf_floor = st.number_input("Flag power factor below", min_value=0.5, max_value=1.0, value=0.90, step=0.01,
-                                   key="us_pf_floor")
-        fl = bill_audit(res["_df"] if "_df" in res else u, items, pf_floor=pf_floor)
-        if not fl:
-            st.success("No arithmetic inconsistencies found in the bills supplied.")
-        for f in fl:
-            {"RED": st.error, "AMBER": st.warning, "INFO": st.info}[f["level"]](f"{f['month']}: {f['msg']}")
-        keep("Bill audit", [f"{len(fl)} item(s) flagged for follow-up with the utility." if fl else
-                            "No arithmetic inconsistencies were found in the bills supplied."] +
-             [f"{f['month']}: {f['msg']}" for f in fl[:8]])
-
-    elif sec == US_SECTIONS[1]:
-        k = demand_kpis(u)
-        if not k["ok"]:
-            st.info(k["msg"])
-        else:
-            a, b, c = st.columns(3)
-            a.metric(f"Highest recorded ({dem_unit})", f"{k['peak']:,.1f}")
-            b.metric("Average load factor", f"{k['avg_load_factor']:.0f}%")
-            if "demand_share" in k:
-                c.metric("Demand charges, share of bill", f"{k['demand_share']:.0f}%")
-            lines = []
-            if "eff_rate" in k and "energy_only_rate" in k and "all_in_rate" in k:
-                lines.append(f"Energy charge alone is {money(k['energy_only_rate'], 4)} per kWh; the bill as a whole "
-                             f"costs {money(k['all_in_rate'], 4)} per kWh, and demand charges average "
-                             f"{money(k['eff_rate'], 2)} per {dem_unit} of billed demand.")
-            for ln in lines:
-                st.write(ln)
-            st.dataframe(k["table"].round(2), hide_index=True)
-            rate_default = float(params.get("demand_rate") or 0.0)
-            c1, c2, c3 = st.columns(3)
-            rate = c1.number_input(f"Demand rate ({cur or ''} per {dem_unit}-month)", min_value=0.0,
-                                   value=rate_default, key="us_dem_rate")
-            ratchet = c2.number_input("Ratchet: % of highest demand in the previous 11 months (0 = none)",
-                                      min_value=0.0, max_value=100.0, value=0.0, key="us_ratchet",
-                                      help="Check the rate schedule. Many utilities set a minimum billing demand from a past peak.")
-            min_kw = c3.number_input(f"Minimum billing demand ({dem_unit})", min_value=0.0, value=0.0, key="us_min_kw")
-            t = peak_shave_table(u, rate, ratchet, min_kw)
-            paras = list(lines)
-            if len(t):
-                st.markdown("**What a sustained cut in peak demand is worth**")
-                st.dataframe(t.round(1), hide_index=True)
-                st.caption("first-year keeps today's ratchet floor from past peaks; steady-state lets the ratchet reset. "
-                           "A real saving needs the cut in EVERY month, so confirm the cause of each peak first.")
-                paras.append("A sustained 10% cut in recorded demand is worth about "
-                             f"{money(float(t[t['cut_pct'] == 10]['saving_first_year'].iloc[0]))} in the first year and "
-                             f"{money(float(t[t['cut_pct'] == 10]['saving_steady_state'].iloc[0]))} a year once any ratchet resets.")
-                if len(u[u["max_demand_kva"].notna()]) < 12:
-                    st.warning("Fewer than 12 months of demand are available, so the ratchet cannot be tested properly.")
-                keep("Demand charges and peak shaving", paras, t.round(1))
-            st.markdown("**Storage screening (demand-charge saving only)**")
-            c1, c2, c3, c4 = st.columns(4)
-            kw_s = c1.number_input(f"{dem_unit} to shave", min_value=0.0, value=0.0, key="us_b_kw")
-            hrs = c2.number_input("Hours of storage", min_value=0.0, value=2.0, key="us_b_h")
-            cpk = c3.number_input(f"Installed cost per {dem_unit}", min_value=0.0, value=0.0, key="us_b_ckw",
-                                  help="Enter an installer quote; no default is assumed.")
-            cpe = c4.number_input("Installed cost per kWh", min_value=0.0, value=0.0, key="us_b_ckwh")
-            if kw_s > 0 and rate > 0:
-                bs = battery_screen(kw_s, hrs, cpk, cpe, rate)
-                if bs["ok"]:
-                    st.write(f"Demand saving about **{money(bs['gross_saving'])}** a year (80% reliability allowed). "
-                             + (f"Installed cost {money(bs['capex'])}; simple payback about "
-                                f"**{bs['payback_years']:.1f} years**." if bs["capex"] > 0 and not np.isnan(bs["payback_years"])
-                                else "Enter an installed cost to see payback."))
-                    st.caption("Screening only. It ignores incentives, degradation and any energy arbitrage, and needs "
-                               "15-minute interval data to confirm the peak can be shaved reliably.")
-            st.markdown("**Demand response**")
-            c1, c2 = st.columns(2)
-            dr_kw = c1.number_input(f"Curtailable load ({dem_unit})", min_value=0.0, value=0.0, key="us_dr_kw")
-            dr_pay = c2.number_input("Programme payment per kW-year", min_value=0.0, value=0.0, key="us_dr_pay",
-                                     help="Take this from the utility or aggregator's offer.")
-            if dr_kw > 0 and dr_pay > 0:
-                d_ = demand_response(dr_kw, dr_pay)
-                st.write(f"About **{money(d_['yearly'])}** a year at 80% performance. Check the programme's penalties "
-                         "and the plant's tolerance for curtailment.")
-
-    elif sec == US_SECTIONS[2]:
-        shift = st.number_input("Share of on-peak kWh that could move off-peak (%)", min_value=0.0, max_value=100.0,
-                                value=10.0, step=5.0, key="us_tou_shift")
-        t = tou_shift(u, shift)
-        if not t["ok"]:
-            st.info(t["msg"] + " Read them from the bill, or add the columns on_peak_kwh, off_peak_kwh, on_peak_rate "
-                    "and off_peak_rate in the first tab.")
-        else:
-            st.write(f"On-peak is {t['on_share']:.0f}% of kWh. On-peak costs {money(t['on_rate'], 4)} per kWh against "
-                     f"{money(t['off_rate'], 4)} off-peak, a spread of {money(t['spread'], 4)}. Moving {shift:.0f}% of "
-                     f"on-peak kWh is worth about **{money(t['saving_year'])}** a year.")
-            st.caption("Energy charge only. Check the plant's shifts and process limits, and whether the rate also has "
-                       "time-of-use demand charges.")
-            keep("Time-of-use shifting", [f"On-peak is {t['on_share']:.0f}% of kWh; the on-peak to off-peak price spread "
-                                           f"is {money(t['spread'], 4)} per kWh. Moving {shift:.0f}% of on-peak kWh is "
-                                           f"worth about {money(t['saving_year'])} a year (assumption, validate against "
-                                           "operations)."])
-
-    elif sec == US_SECTIONS[3]:
-        st.caption("Enter the rate you are on first (name it 'Current') to check the model reproduces your bills, then "
-                   "alternatives. Leave a column empty if the rate does not use it. Modelled: customer charge, flat "
-                   "energy, a two-block tier (tier_kwh, tier2_rate), time-of-use energy (on_peak_rate, off_peak_rate, "
-                   "using your bills' on-peak and off-peak kWh), a summer season (summer_months such as 6-9, with its "
-                   "own energy and demand rate), riders, demand with ratchet and minimum. Not modelled: more than "
-                   "two tiers, time-of-use or seasonal demand charges, summer time-of-use rates, minimum bills.")
-        seed = ss.get("us_offer_df", pd.DataFrame({c: ([""] * 2 if c in ("offer", "summer_months") else [np.nan] * 2)
-                                                   for c in OFFER_COLS}).assign(offer=["Current", ""]))
-        for c_ in OFFER_COLS:
-            if c_ not in seed.columns:
-                seed[c_] = np.nan
-        off = st.data_editor(seed, num_rows="dynamic", key="us_offer_editor")
-        ss["us_offer_df"] = off
-        tax = st.number_input("Taxes and fees on the bill (%)", min_value=0.0, value=0.0, key="us_rate_tax")
-        out, note = rate_compare(u, off, tax)
-        if note:
-            st.warning(note)
-        if len(out):
-            st.dataframe(out.round(0), hide_index=True)
-            act = out.attrs.get("actual_annual")
-            cur_row = out[out["rate"].str.lower().str.startswith("current")]
-            paras = []
-            if act and len(cur_row):
-                gap = float(cur_row["modelled_annual_cost"].iloc[0]) / act - 1
-                st.write(f"Model check: your current rate modelled at {money(float(cur_row['modelled_annual_cost'].iloc[0]))} "
-                         f"against {money(act)} actually paid ({gap:+.1%}). If this gap is large, the model is missing "
-                         "tiers, seasons, riders or time-of-use, and the comparison below is unreliable.")
-                paras.append(f"Model check: current rate modelled within {gap:+.1%} of the amount actually paid.")
-            best = out.sort_values("modelled_annual_cost").iloc[0]
-            paras.append(f"Lowest modelled cost: {best['rate']} at {money(float(best['modelled_annual_cost']))} a year "
-                         f"(features modelled: {best['features_modelled']}). Time-of-use or seasonal demand charges, more "
-                         "than two tiers and minimum bills are not modelled.")
-            keep("Rate schedule comparison", paras, out.round(0))
-            st.caption("Before switching, confirm eligibility, minimum terms, exit fees and any rider not modelled here.")
-
-    elif sec == US_SECTIONS[4]:
-        c1, c2, c3 = st.columns(3)
-        kwp = c1.number_input("System size (kW DC)", min_value=0.0, value=0.0, key="us_s_kw")
-        yld = c2.number_input("Yearly yield (kWh per kW)", min_value=0.0, value=0.0, key="us_s_y",
-                              help="From a PVWatts run (NREL) or the installer's proposal.")
-        cpk = c3.number_input("Installed cost per kW", min_value=0.0, value=0.0, key="us_s_c",
-                              help="Enter an installer quote; no default is assumed.")
-        c1, c2, c3 = st.columns(3)
-        self_use = c1.number_input("Share used on site (%)", min_value=0.0, max_value=100.0, value=90.0, key="us_s_self")
-        try:
-            from msme_suite import variable_rate
-            vr_default = float(variable_rate(res))
-        except Exception:
-            vr_default = float("nan")
-        imp_v = c2.number_input("Value of a kWh used on site", min_value=0.0, key="us_s_imp",
-                                value=round(vr_default, 4) if np.isfinite(vr_default) else 0.0,
-                                help="Defaults to the bill's variable rate (everything except demand and fixed charges): "
-                                     "solar rarely lowers demand charges.")
-        exp_c = c3.number_input("Export credit per kWh", min_value=0.0, value=0.0, key="us_s_exp",
-                                help="Depends on the utility's net-metering or export-credit tariff.")
-        c1, c2, c3 = st.columns(3)
-        inc = c1.number_input("Incentives and tax benefit (% of cost)", min_value=0.0, max_value=100.0, value=0.0, key="us_s_inc",
-                              help="Enter only what you have confirmed applies today.")
-        om = c2.number_input("O&M per kW-year", min_value=0.0, value=0.0, key="us_s_om")
-        deg = c3.number_input("Yearly degradation (%)", min_value=0.0, max_value=5.0, value=0.5, key="us_s_deg")
-        s = solar_netmetering(kwp, yld, cpk, self_use, imp_v, exp_c, inc, om, deg)
-        if not s["ok"]:
-            st.info(s["msg"])
-        else:
-            st.write(f"Generation about **{s['gen']:,.0f} kWh** a year ({s['self_kwh']:,.0f} used on site, "
-                     f"{s['export_kwh']:,.0f} exported). Year-1 value **{money(s['year1'])}**."
-                     + (f" Net cost {money(s['net_capex'])}; simple payback about **{s['payback_years']:.1f} years**."
-                        if s["net_capex"] > 0 and not np.isnan(s["payback_years"]) else " Enter a cost for payback."))
-            st.caption("Value of on-site kWh uses the energy price you entered. Solar usually does not reduce demand "
-                       "charges because the peak can occur when the sun is down; test with interval data.")
-            keep("Solar and net metering screening",
-                 [f"{kwp:g} kW system: about {s['gen']:,.0f} kWh a year; year-1 value {money(s['year1'])}"
-                  + (f"; simple payback about {s['payback_years']:.1f} years on a net cost of {money(s['net_capex'])}."
-                     if s["net_capex"] > 0 and not np.isnan(s["payback_years"]) else ".")
-                  + " Inputs were entered by the preparer; demand-charge savings are not assumed."])
-
-    elif sec == US_SECTIONS[5]:
-        st.caption("Upload interval data: a Green Button CSV from the utility, or any CSV with a timestamp and a kW or "
-                   "kWh column. The app converts kWh per interval to kW.")
-        f = st.file_uploader("Interval CSV", type="csv", key="us_interval")
-        win = st.selectbox("Utility demand interval (minutes)", [15, 30, 60, 5], key="us_win",
-                           help="Check the rate schedule: the utility averages kW over this window to set demand.")
-        if f is not None:
-            try:
-                from msme_suite import interval_report
-                x, note = parse_interval_us(read_interval_csv(f.getvalue()))
-                st.caption(note)
-                xw = window_demand(x, win)
-                r = interval_report(xw, float(params.get("demand_rate") or 0))
-                a, b, c = st.columns(3)
-                a.metric(f"Peak kW ({win}-min)", f"{r['max']:.1f}")
-                b.metric("Average kW", f"{r['avg']:.1f}")
-                c.metric("Load factor", f"{r['load_factor']:.0f}%")
-                st.write(f"Baseload about **{r['baseload']:.1f} kW** ({r['baseload_share']:.0f}% of average). Peak at "
-                         f"{r['peak_time']:%b %d %H:%M}.")
-                st.bar_chart(r["hourly"])
-                st.markdown("**If the highest readings were trimmed**")
-                st.dataframe(r["shave"].round(1), hide_index=True)
-                st.markdown("**Ten highest intervals**")
-                st.dataframe(r["top10"], hide_index=True)
-                keep("Interval data", [f"{len(xw):,} readings at {win}-minute demand. Peak {r['max']:.1f} kW at "
-                                       f"{r['peak_time']:%b %d %H:%M}; average {r['avg']:.1f} kW; load factor "
-                                       f"{r['load_factor']:.0f}%; baseload {r['baseload']:.1f} kW."], r["top10"])
-            except Exception as e:
-                st.error(f"Could not read the file: {e}")
-
-    elif sec == US_SECTIONS[6]:
-        c1, c2, c3 = st.columns(3)
-        area = c1.number_input("Conditioned floor area", min_value=0.0, value=0.0, key="us_area")
-        au = c2.selectbox("Area unit", ["sq ft", "sq m"], index=0 if area_unit == "sq ft" else 1, key="us_area_unit")
-        ref = c3.number_input("Reference electric EUI (kBtu per sq ft per year)", min_value=0.0, value=0.0, key="us_ref",
-                              help="Enter a value from ENERGY STAR Portfolio Manager, CBECS or a peer you trust. None assumed.")
-        spend_y = float(res.get("annual_spend") or 0.0)
-        e = eui(annual_kwh, area, au, spend_y or None, ref)
-        if not e["ok"]:
-            st.info(e["msg"])
-        else:
-            a, b, c = st.columns(3)
-            a.metric("Electric EUI (kBtu/sq ft-yr)", f"{e['kbtu_per_sqft']:.1f}")
-            b.metric("kWh per sq m per year", f"{e['kwh_per_sqm']:.0f}")
-            if "cost_per_sqft" in e:
-                c.metric("Cost per sq ft per year", money(e["cost_per_sqft"], 2))
-            paras = [f"Electric EUI {e['kbtu_per_sqft']:.1f} kBtu per sq ft per year ({e['kwh_per_sqm']:.0f} kWh per sq m), "
-                     "electricity only; other fuels are not included, so it is not a site or source EUI."]
-            if "vs_ref_pct" in e:
-                st.write(f"{e['vs_ref_pct']:+.0f}% against the reference you entered; the gap is about "
-                         f"{e['excess_kwh']:,.0f} kWh a year.")
-                paras.append(f"{e['vs_ref_pct']:+.0f}% against the reference value entered by the preparer.")
-            st.caption("Electricity only. A fair comparison needs the building type, hours, climate and all fuels; "
-                       "Portfolio Manager does this properly.")
-            keep("Building benchmark (electric EUI)", paras)
-        pm = portfolio_manager_rows(u)
-        if len(pm):
-            st.markdown("**ENERGY STAR Portfolio Manager meter entries (paste-ready)**")
-            st.dataframe(pm, hide_index=True)
-            st.download_button("Download rows to paste into Portfolio Manager (CSV)", pm.to_csv(index=False),
-                               "portfolio_manager_rows.csv", "text/csv")
-            st.caption("Do not upload this file directly. In Portfolio Manager, open the electric meter, download its "
-                       "single-meter spreadsheet, paste these values into the matching columns without reformatting, "
-                       "then upload that template. Set the meter's units to kWh (thousand Watt-hours). These are "
-                       "calendar-month totals; if the bills run on other dates, use the real service dates, and "
-                       "leave no gaps or overlaps between entries.")
-
-    elif sec == US_SECTIONS[7]:
-        c1, c2, c3 = st.columns(3)
-        cost = c1.number_input("Project cost", min_value=0.0, value=0.0, key="us_e_cost")
-        sav = c2.number_input("Yearly saving", min_value=0.0, value=0.0, key="us_e_sav")
-        life = c3.number_input("Useful life (years)", min_value=1, max_value=40, value=15, key="us_e_life")
-        c1, c2, c3 = st.columns(3)
-        disc = c1.number_input("Discount rate (%)", min_value=0.0, max_value=30.0, value=7.0, key="us_e_disc")
-        esc = c2.number_input("Energy price escalation (%/yr)", min_value=0.0, max_value=15.0, value=2.0, key="us_e_esc")
-        reb = c3.number_input("Utility rebate", min_value=0.0, value=0.0, key="us_e_reb")
-        c1, c2 = st.columns(2)
-        tx = c1.number_input("Tax benefit (% of cost, confirmed only)", min_value=0.0, max_value=100.0, value=0.0, key="us_e_tax")
-        omy = c2.number_input("Extra O&M per year", min_value=0.0, value=0.0, key="us_e_om")
-        pe = project_economics(cost, sav, life, disc, esc, reb, tx, omy)
-        if not pe["ok"]:
-            st.info(pe["msg"])
-        else:
-            a, b, c, d_ = st.columns(4)
-            a.metric("Net cost", money(pe["net_cost"]))
-            b.metric("Simple payback", f"{pe['simple_payback_years']:.1f} yr")
-            c.metric("NPV", money(pe["npv"]))
-            d_.metric("SIR", f"{pe['sir']:.2f}")
-            st.caption(f"IRR {pe['irr']:.1%}. SIR is the present value of savings divided by net cost; above 1 pays back "
-                       "within the life at this discount rate. Inputs are the preparer's, so validate them.")
-            keep("Project economics (example project)", [
-                f"Net cost {money(pe['net_cost'])}; simple payback {pe['simple_payback_years']:.1f} years; NPV "
-                f"{money(pe['npv'])}; SIR {pe['sir']:.2f} at a {disc:.1f}% discount rate over {int(life)} years. "
-                "Inputs entered by the preparer."])
-
-    else:
-        st.markdown("**Where this review sits**")
-        for t, dsc in AUDIT_LEVELS:
-            st.write(f"**{t}.** {dsc}")
-        st.markdown("**Programmes and incentives to check (confirm each is current)**")
-        for it in PROGRAM_CHECKLIST:
-            st.checkbox(it, key=f"us_prog_{abs(hash(it))}")
-        keep("Audit scope and programme checklist",
-             ["This review is a bill-based desk review. A site walk-through (ASHRAE Level 1) is the usual next step; "
-              "Level 2 adds measurements and engineering analysis for each measure; Level 3 supports a financing "
-              "decision.",
-              "Check before acting: utility rebates (pre-approval is often required), state incentives (DSIRE), "
-              "demand-response programmes, current federal tax treatment, DOE Industrial Assessment Centers "
-              "(for eligible manufacturers), and local benchmarking rules."])
-
-    res["extra_sections"] = list(store.values())
+# =========================================================================================================
+# 10. Knowledge-base entries for chat_assistant.KB (United States only)
+# =========================================================================================================
+_G = "US DOE / ORNL, Understanding Your Utility Bills: Electricity (ORNL/SPR-2021/1839, 2021)"
+US_KB = [
+    dict(topic="us_demand_billing", markets=("United States",),
+         keys=("demand", "billed demand", "actual demand", "peak demand", "ratchet", "coincident", "4cp", "cp", "demand window",
+               "15 minute", "minimum demand", "demand spike", "demand charge"),
+         text=("Demand is the rate of electricity use, averaged over a window (often 15 minutes): 25 kWh in 15 minutes is "
+               "100 kW. Utilities bill the month's PEAK demand, so one spike sets the charge for the month. Actual demand is the "
+               "observed peak; billed demand is the actual demand adjusted by the rate's clauses and is what the demand charge "
+               "multiplies. A ratchet sets a minimum billed demand, usually 70% to 80% of the highest demand in the previous "
+               "11 months; a sign of one is the same billed demand on several bills after the highest month. Coincident-peak "
+               "(CP) charges use the plant's demand when the GRID peaks, and four-coincident-peak (4CP) averages that over the "
+               "four peak months (usually June to September) for the next calendar year; the grid peak is usually a weekday "
+               "afternoon between 1 and 5 p.m., and some utilities send 4CP warnings. Example: readings of 379, 427, 393 and "
+               "401 kW give a 4CP demand of 400 kW. Motor soft starters and VFDs do not cut demand charges much, because start-up "
+               "inrush lasts seconds and averages out over the window; they do extend motor life."),
+         verify="the utility's rate schedule (billing demand, ratchet and coincident-peak clauses); " + _G),
+    dict(topic="us_power_factor", markets=("United States",),
+         keys=("power factor", "pf", "capacitor", "kvar", "kva", "reactive", "penalty"),
+         text=("Power factor (PF) is real power (kW) divided by apparent power (kVA). A low PF makes the utility deliver more "
+               "kVA for the same work, so utilities penalise it. If demand is billed on kW with a minimum PF, adjusted demand = "
+               "real demand x required PF / actual PF (only when PF is below the minimum) and the penalty = demand rate x "
+               "(adjusted - real). If demand is billed on kVA, any PF below 1.0 is already in the charge, even with no penalty line. "
+               "Example: PF 0.85, billed demand 846 kW, minimum PF 0.95, $8/kW gives real demand 757 kW and a $712 penalty for the "
+               "month. Penalties are rarely printed on the bill and also lift the ratchet floor for the next 11 months. Fix low PF "
+               "with capacitor banks near the service entrance: static capacitors for the baseload, switched (dynamic) ones for "
+               "the rest, and correct only to the utility's minimum because over-correction makes current lead voltage."),
+         verify="the utility's rate schedule (minimum power factor and whether demand is billed in kW or kVA); " + _G),
+    dict(topic="us_riders", markets=("United States",),
+         keys=("rider", "riders", "tcrf", "eecrf", "decommissioning", "fuel cost", "recovery factor", "surcharge", "dsic",
+               "refund", "credit", "pass-through", "pass through", "tdsp"),
+         text=("Riders are changes to the rate structure for a stated purpose, such as transmission cost recovery, energy "
+               "efficiency cost recovery, renewable energy development, nuclear decommissioning and fuel cost recovery. Some "
+               "apply only in certain months. Each is billed per kWh, per kW or as a percentage, and refund or credit riders "
+               "are subtracted. In a deregulated market the delivery utility's riders can arrive as one lump (a 'pass-through "
+               "charge') and must be rebuilt from the rate schedule. To value a saving, sum the per-kWh charges (marginal "
+               "energy cost) and the per-kW charges (marginal demand cost), with refunds negative."),
+         verify="the utility's rider schedule; " + _G),
+    dict(topic="us_deregulated", markets=("United States",),
+         keys=("deregulat", "retail electric", "rep", "supplier", "energy provider", "choice", "two bills", "multiple bills",
+               "grid losses", "all-in", "texas", "pennsylvania"),
+         text=("In regulated markets the utility owns everything from generator to meter and rates are set by the state public "
+               "utility commission. In a deregulated (retail-choice) market, retail electric providers sell the energy and the "
+               "utility delivers it, so you may get two bills or one bill with pass-through charges. As of 2020 more than 15 "
+               "states plus Washington, D.C. had allowed it in some form, and municipal utilities and cooperatives are often "
+               "exempt. Use the utility's bill for kWh (the energy provider's kWh is larger because of grid losses) and add both "
+               "bills for the all-in cost. Fixed-price contracts give certainty but can lock in a price when the market falls."),
+         verify="the state public utility commission and the utility; " + _G),
+    dict(topic="us_sales_tax", markets=("United States",),
+         keys=("sales tax", "tax exemption", "exempt", "predominant use", "manufactur", "refund", "tax"),
+         text=("Many states let manufacturers claim a sales-tax exemption on electricity if at least half of a meter's energy "
+               "is used for production (manufacturing, processing, refining; purchasing, maintenance, testing and storage "
+               "do not count). A predominant-use study by an independent third party is normally needed, and some states refund up "
+               "to 24 months of past tax. In the guide's Texas example a 7% sales tax came to about 9,418 for the year and more "
+               "than 18,000 was recoverable over two years. Check whether the state offers it."),
+         verify="the state comptroller or revenue department and the utility; " + _G),
+    dict(topic="us_rate_class", markets=("United States",),
+         keys=("rate class", "rate schedule", "general service", "service type", "primary", "secondary", "voltage",
+               "minimum billed demand", "wrong rate", "meter consolidation", "consolidat"),
+         text=("Utilities offer rate schedules by expected demand: exterior lighting, small, medium and large general service "
+               "(the thresholds in the guide's example, under 10 kW, over 10 kW and 100 to 3,000 kVA, are illustrations, not "
+               "universal). Large general-service rates often carry a minimum billed demand, small ones higher per-kWh rates. "
+               "Primary service (the customer owns the transformer) is usually cheaper than secondary but costs the customer "
+               "equipment. Recheck each meter's class after new meters, new equipment or a changed layout: in the guide's example, "
+               "leaving a converted production floor on a rate with a 4,000 kW minimum instead of one with 500 kW cost about "
+               "39,800 in a single month. Combining meters can remove duplicated fixed fees and change the class."),
+         verify="the utility's tariff book and the state public utility commission; " + _G),
+    dict(topic="us_tou_rates", markets=("United States",),
+         keys=("time of use", "tou", "on-peak", "off-peak", "on peak", "off peak", "shoulder", "critical peak", "cpp", "cpr",
+               "real-time", "real time", "rtp", "block rate", "declining", "inverted", "increasing block", "demand response",
+               "curtail", "interruptible", "load shift", "load shed"),
+         text=("Block rates change the unit price with the amount used (declining or inverted/increasing blocks, sometimes with "
+               "a cap that moves with billed demand). Time-of-use pricing charges more when the grid is strained: on-peak and "
+               "off-peak periods (sometimes shoulder periods), critical peak pricing (higher price on called days) or critical "
+               "peak rebates (payment for load cut on those days; usually 10 to 20 events a year with at least a day's warning), "
+               "and real-time pricing that follows the wholesale market. Load shedding is a temporary cut in demand; load "
+               "shifting moves it to off-peak hours; demand response, curtailment and interruptible rates pay for doing so on "
+               "a utility signal."),
+         verify="the utility's rate schedule and demand-response programme; " + _G),
+    dict(topic="us_net_metering", markets=("United States",),
+         keys=("net metering", "export", "feed-in", "feed in", "virtual net", "aggregate net", "solar export", "cogeneration"),
+         text=("Net metering credits on-site generation sent to the grid. The credit is usually a fraction of the retail rate or "
+               "the wholesale price. Structures include feed-in (pays more for exports than the retail price), net purchase and "
+               "sale (pays less), aggregate net metering (combine several meters) and virtual net metering (several customers "
+               "share one project). State rules, and the eligible technologies, differ; see the DSIRE database."),
+         verify="the utility's net-metering tariff and DSIRE (dsireusa.org); " + _G),
+    dict(topic="us_cost_of_electricity", markets=("United States",),
+         keys=("blended", "marginal", "cost per kwh", "value of a kwh", "savings value", "project saving", "cost of electricity"),
+         text=("Blended cost is total electricity cost divided by kWh: quick, but it lumps fixed and demand charges into kWh and "
+               "cannot value a demand saving. Marginal cost is what the next kWh or kW costs: add the per-kWh charges (energy "
+               "blocks and riders) and, separately, the per-kW charges. With block rates use the block the last kWh falls in, "
+               "weighted by the months each applies. Guide example: blended 0.077 per kWh against a marginal 0.053 per kWh and "
+               "5.5351 per kW. Value a kWh saving at the marginal energy cost and a kW saving at the marginal demand cost."),
+         verify="the rate schedule and riders; " + _G),
+    dict(topic="us_load_factor", markets=("United States",),
+         keys=("load factor", "elf", "plf", "production load factor", "shift", "single shift", "equipment left on"),
+         text=("Electrical load factor = kWh / (actual demand x hours in the billing period); use ACTUAL, not billed, demand. "
+               "Typical values: one shift 0.20 to 0.25, two shifts 0.45 to 0.60, three shifts 0.75 to 0.85. Production load factor "
+               "uses production hours instead: about 0.85 is good, well above 1.0 means equipment is running outside production "
+               "hours, and well below 1.0 means demand spikes. A 24/7 plant has equal ELF and PLF."),
+         verify=_G),
+    dict(topic="us_bill_checks", markets=("United States",),
+         keys=("recreate", "bill check", "billing error", "wrong bill", "verify bill", "late fee", "late payment", "apr",
+               "calendar", "calendariz", "billing period", "meter reading", "multiplier"),
+         text=("Recreating a bill from the rate schedule and the meter readings has three outcomes: it matches; it does not "
+               "match because the wrong rate structure was used; or it does not match because the bill has an error (failed "
+               "meter, data entry). Meter energy = (present - prior reading) x meter multiplier. Billing periods differ in length "
+               "(from under 25 to about 35 days), so calendarise: divide by billing days and allocate to calendar months. Late "
+               "fees can be up to about 10% of the balance; a 5% fee is an annualised rate of about 80%, so check whether payment "
+               "must be postmarked or received by the due date."),
+         verify="the utility's rate schedule and billing department; " + _G),
+    dict(topic="us_tracking_tools", markets=("United States",),
+         keys=("energy footprint", "enpi", "energy performance indicator", "better plants", "tracking", "baseline",
+               "energy intensity", "sec", "significant energy user"),
+         text=("DOE's free Energy Footprint Tool (Excel) collects and tracks energy use and the variables behind it and helps "
+               "list significant energy users. The Energy Performance Indicator (EnPI) tool uses regression to normalise energy "
+               "use for production, weather and similar variables and is what Better Plants uses to track energy-intensity "
+               "improvement."),
+         verify="DOE Better Buildings, Better Plants; " + _G),
+]
