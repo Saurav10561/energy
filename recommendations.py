@@ -144,6 +144,12 @@ def tariff_values(df, p, unit):
         tod = _f(r, "tod_charge") / bu if pd.notna(_f(r, "tod_charge")) else 0.0
         ed = (_f(r, "ed_pct") if pd.notna(_f(r, "ed_pct")) else 0.0) / 100
         tax = _f(r, "tax_on_sale") / (kwh if kwh > 0 else bu) if pd.notna(_f(r, "tax_on_sale")) else 0.0
+        if not india and pd.notna(_f(r, "tax_on_sale")) and pd.notna(_f(r, "total_current_charges")):
+            # outside India the tax is a percentage of ALL charges; a saved kWh avoids tax only on the per-kWh
+            # charges, not on demand or fixed charges
+            pre = _f(r, "total_current_charges") - _f(r, "tax_on_sale")
+            if pre > 0:
+                tax = (_f(r, "tax_on_sale") / pre) * (e + w + fac + tod + rider)
         c = _f(r, "tod_c_rate")
         c = c if pd.notna(c) else tod
         # a unit saved above the reference level also loses the consumption rebate paid on it
@@ -240,6 +246,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     avg_day = float(np.mean(list(day_kwh.values())))
     has_zones = u["tod_c_units"].notna().any()
 
+    fit, limiter, cap_vals = None, "", []
     if user_kwp:
         kwp = user_kwp
     else:
@@ -255,7 +262,9 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         if cd:
             caps.append(float(cd))
             cap_names.append("contract demand")
+        cap_vals = list(zip(cap_names, caps))
         kwp = min([fit] + caps)
+        limiter = "daytime load" if fit <= min(caps + [fit]) else cap_names[caps.index(min(caps))]
         kwp = float(int(kwp // 5 * 5))
     if kwp < 5:
         res.setdefault("hints", []).append("The daytime load or roof area is too small for a worthwhile rooftop system.")
@@ -295,11 +304,12 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     itemised = bool(tv["itemised"].all())
     rebate_txt = ", after the daytime rebate you give up" if (india and has_zones) else ""
     unit_word = "kVAh" if unit == "kVAh" else "kWh"
-    why = (f"Your plant draws about {avg_day:,.0f} kWh a month in daylight hours, so a {kwp:g} kWp roof system "
-           f"(about {kwp * SQM_PER_KWP:,.0f} sq m of shadow-free roof) can feed the site directly instead of "
+    lim_why = (f" The size is limited by the {limiter}." if limiter and limiter != "daytime load" else "")
+    why = (f"Your plant draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
+           f"system (about {kwp * SQM_PER_KWP:,.0f} sq m of shadow-free roof at {SQM_PER_KWP:g} sq m per kWp) can feed the site directly instead of "
            f"exporting. At this site it should generate about {gen_y:,.0f} kWh a year, and {fully:.0f}% of that "
            f"replaces grid units. Each unit it replaces saves about {_r(p_lo)} to {_r(p_hi)} on your bill{rebate_txt}. "
-           f"That is roughly {share:.0f}% of your yearly bill.")
+           f"That is roughly {share:.0f}% of your yearly bill.{lim_why}")
     caps_txt = (f", and kept within the {' and '.join(cap_names)}" if cap_names and not user_kwp else
                 " (size entered by the preparer)" if user_kwp else "")
     day_txt = "zones B and C" if has_zones else day_src
@@ -315,8 +325,21 @@ def _solar(res, df, p, tv, unit, spend_year, add):
                      f"{_r(tv['v_c'].min())} to {_r(tv['v_c'].max())} per kWh, plus sales tax of {_r(tv['tax'].mean())} "
                      "per kWh avoided. Demand charges are not counted, because solar cannot be relied on to lower the "
                      "monthly peak.")
-    detail = (f"Size: the smallest month's daytime use ({day_txt}) "
-              f"divided by the monthly yield, times {GEN_HAIRCUT:.0%}, rounded down to {kwp:g} kWp{caps_txt}. "
+    if user_kwp:
+        size_txt = f"Size: {kwp:g} kWp (size entered by the preparer). "
+    else:
+        lim_bits = []
+        for nm, v in cap_vals:
+            if nm == "roof area":
+                lim_bits.append(f"the roof limit is {v:,.0f} kWp ({float(p['roof_sqm']):,.0f} sq m at {SQM_PER_KWP:g} sq m per kWp)")
+            else:
+                lim_bits.append(f"the {nm} limit is {v:,.0f} kWp")
+        size_txt = (f"Size: the daytime-load size is {fit:,.0f} kWp (the smallest month's daytime use, {day_txt}, "
+                    f"divided by that month's yield, times {GEN_HAIRCUT:.0%})"
+                    + ("; " + "; ".join(lim_bits) if lim_bits else "")
+                    + f". The smaller of these, rounded down to {kwp:g} kWp, is used, so the system is limited by "
+                    f"the {limiter}. ")
+    detail = (size_txt +
               f"Generation: {gen_y:,.0f} kWh a year from {ysrc}; {used_y:,.0f} kWh of it is used on site and exports are valued at zero. "
               f"{value_txt} Low case also takes {1 - GEN_HAIRCUT:.0%} off generation. "
               f"Cost: {cost_txt}")
@@ -330,7 +353,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     res["kpi"]["solar_kwp"] = kwp
     res["kpi"]["solar_gen"] = gen_y
     res.setdefault("assumptions", []).append(
-        f"Solar: {kwp:g} kWp sized to daytime use; yield: {ysrc}; cost: {cost_txt} Exports are valued at zero; "
+        f"Solar: {kwp:g} kWp, " + (f"limited by the {limiter}" if limiter else "size entered by the preparer") + f"; yield: {ysrc}; cost: {cost_txt} Exports are valued at zero; "
         f"the low case takes {1 - GEN_HAIRCUT:.0%} off generation for soiling, outages and days the site is closed.")
 
 
