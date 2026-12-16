@@ -344,10 +344,10 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     rebate_txt = ", after the daytime rebate you give up" if (india and has_zones) else ""
     unit_word = "kVAh" if unit == "kVAh" else "kWh"
     lim_why = (f" The size is limited by the {limiter}." if limiter and limiter != "daytime load" else "")
-    why = (f"Your plant draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
-           f"system (about {kwp * SQM_PER_KWP:,.0f} sq m of shadow-free roof at {SQM_PER_KWP:g} sq m per kWp) can feed the site directly instead of "
+    why = (f"The site draws about {avg_day:,.0f} kWh a month on average in daylight hours, so a {kwp:g} kWp roof "
+           f"system (about {kwp * SQM_PER_KWP * (1 if india else 10.7639):,.0f} {'sq m' if india else 'sq ft'} of shadow-free roof) can feed the site directly instead of "
            f"exporting. At this site it should generate about {gen_y:,.0f} kWh a year, and {fully:.0f}% of that "
-           f"replaces grid units. Each unit it replaces saves about {_r(p_lo)} to {_r(p_hi)} on your bill{rebate_txt}. "
+           f"replaces grid units. Each unit it replaces saves about {_r(p_lo) if _r(p_lo) == _r(p_hi) else _r(p_lo) + ' to ' + _r(p_hi)} on the bill{rebate_txt}. "
            f"That is roughly {share:.0f}% of your yearly bill.{lim_why}")
     caps_txt = (f", and kept within the {' and '.join(cap_names)}" if cap_names and not user_kwp else
                 " (size entered by the preparer)" if user_kwp else "")
@@ -642,7 +642,7 @@ def _peak_us(res, df, p, add):
             "No ratchet or minimum was entered; check the rate schedule, because a ratchet would delay the saving. ")
     which = "power-factor-adjusted (billed) demand" if pf_adj else "recorded demand"
     why = (f"Demand charges bill the highest {unit_d} in the month. Your highest {which} was {peak:,.1f} {unit_d}, "
-           f"and every 10 {unit_d} removed from the monthly peak is worth about {per10:,.0f} a year ({rate:g} x 12 x 10). "
+           f"and every 10 {unit_d} removed from the monthly peak is worth about {'' if p.get('market', 'India') == 'India' else '$'}{per10:,.0f} a year ({rate:g} x 12 x 10). "
            f"{rtxt}Stagger the starts of the largest motors, stop equipment overlapping at the same hour, and set a "
            "demand alarm or controller just under the target. Peaks set in one 15-minute window, so find out what "
            "runs together at that hour first.")
@@ -736,9 +736,9 @@ def _efficiency(res, df, p, tv, unit, add_):
     if not has("led", "light"):
         lo_u, hi_u = band(LIGHT["share"], LIGHT["saving"])
         add("Replace old lighting with LED and add controls",
-            f"Lighting is typically {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%} of an industrial site's units (check "
-            "your own: offices and shops usually use more), and LED "
-            f"high-bay fittings with daylight and occupancy controls cut that by {LIGHT['saving'][0]:.0%} to "
+            f"Lighting is typically {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%} of a site's units (check "
+            "the actual share by counting fittings), and LED "
+            f"fittings with daylight and occupancy controls cut that by {LIGHT['saving'][0]:.0%} to "
             f"{LIGHT['saving'][1]:.0%}. That is {lo_u:,.0f} to {hi_u:,.0f} units a year. Start with the fittings that "
             "burn more than 10 hours a day.",
             "Low", "annual", lo_u * v, hi_u * v,
