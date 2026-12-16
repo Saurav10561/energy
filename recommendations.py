@@ -28,6 +28,10 @@ import energy_core as EC
 import markets as MK
 import us_tools as UST
 import us_knowledge as USK
+try:
+    import home_checks as HC
+except ImportError:        # home_checks.py missing: no home actions are added
+    HC = None
 
 HIST_PCT = 0.75            # India (MSEDCL): 75% of the highest demand in the preceding 11 months
                            # (US ratchets are utility-specific and come from the preparer; see _peak_us)
@@ -859,6 +863,51 @@ def rank_key(a):
     return (0, rank_tier(a), -(a["hi"] or 0))
 
 
+
+# ------------------------------- home envelope -------------------------------
+def _home(res, p, add):
+    """Actions from the home walk-through, the R-value calculator, the rebate-blocker pre-check and the preparer's own
+    ranking table. Nothing here is read from a bill. Walk-through items are not valued (a site measurement is needed);
+    ranking rows carry the preparer's own cost and saving, shown as indicative."""
+    if HC is None:
+        return
+    A = res["actions"]
+    walk = p.get("home_walk") or {}
+    rv = p.get("home_rvalue") or {}
+    attic = next((x for x in (rv.get("rows") or []) if x.get("component") == "Attic floor"
+                  and (x.get("gap_r") or 0) > 0), None)
+    text = {k: rec for k, _q, rec in HC.WALK}
+    for k, title in HC.WALK_TITLES.items():
+        if walk.get(k) != "Yes" and not (k == "attic_low" and attic):
+            continue
+        why = text[k]
+        if k == "attic_low" and attic:
+            why += (f" The R-value calculator shows the attic floor short by R-{attic['gap_r']:g}; about "
+                    f"{attic.get('add_inches') or 0:g} in of {rv.get('add_material', 'insulation')} would close it.")
+        add(title, why, "Low", "none", None, None, "not valued: needs a site measurement or a quote", None,
+            "Reported by the preparer from the home walk-through.", "", basis="assumed")
+    blockers = p.get("home_blockers") or []
+    if blockers:
+        add("Clear rebate and insulation blockers first",
+            "The pre-check flagged: " + " ".join(b.get("why", b.get("id", "")) for b in blockers),
+            "Medium", "none", None, None, "not valued: resolve before booking insulation work or a rebate", None,
+            "Reported by the preparer in the home pre-check.", "")
+    for row in p.get("home_ranking") or []:
+        name = str(row.get("upgrade") or "").strip()
+        sav = row.get("annual_saving")
+        if not name or sav is None or not sav > 0:
+            continue
+        cost = float(row.get("cost") or 0)
+        reb = min(float(row.get("rebate") or 0), cost)
+        net = max(cost - reb, 0.0)
+        add(f"Home upgrade: {name}",
+            f"The preparer estimates {name.lower()} saves about {sav:,.0f} a year.",
+            "Medium", "annual", float(sav), float(sav), "the preparer's own estimate, not from the bills",
+            net if net > 0 else None,
+            f"Saving and cost are entered by the preparer. Cost {cost:,.0f}" + (f", less a rebate of {reb:,.0f}" if reb else "")
+            + (f", net {net:,.0f}." if reb else "."), "", basis="assumed")
+
+
 def add_recommendations(res, df, p):
     """Adds the specific recommendations to res["actions"] (and res["assumptions"], res["hints"])."""
     A, unit = res["actions"], res["unit"]
@@ -918,5 +967,6 @@ def add_recommendations(res, df, p):
         else:
             res["assumptions"].append(f"The {lab} on the bill are not included in the value of a saved unit, because "
                                       "the bill does not say what they are charged on.")
+    _home(res, p, add)
     A.sort(key=rank_key)
     return res
