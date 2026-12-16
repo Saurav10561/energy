@@ -441,7 +441,7 @@ def analyze(df, p, temp_fn=None):
         pen = items["pf_adjustment"].clip(lower=0).sum()
         inc = -items["pf_adjustment"].clip(upper=0).sum()
         if pen > 0:
-            F.append((OK, f"Power factor penalty charged: {pen:,.0f}. Raising the power factor "
+            F.append((OK, f"Power factor penalty charged: {'' if p.get('market', 'India') == 'India' else '$'}{pen:,.0f}. Raising the power factor "
                           "(for example with a capacitor bank) can reduce or remove it."))
         K["pf_pen"] = float(pen)
         if pen > 0:
@@ -1132,7 +1132,7 @@ def payback_text(a, cost):
     if not cost or cost <= 0:
         return "-"
     if a["kind"] != "annual" or not a["hi"]:
-        return "n/a"
+        return "Not applicable"
     hi, lo = a["hi"], a["lo"] or 0
     fast = cost / hi * 12
     if lo >= 1 and abs(hi - lo) >= 1:
@@ -1508,7 +1508,7 @@ def build_pdf(res, ctx, summary, params):
                 "items (the low case is zero or depends on eligibility), then capital items that take longer than "
                 "7 years to repay. Within each group the larger estimated saving comes first. One-off and unquantified "
                 "actions follow.", small),
-              P("Cost is the implementation estimate entered by the preparer. 'Not assessed' means an "
+              P("Cost is the implementation estimate entered by the preparer. 'Quotation required' means an "
                 "implementation quotation is required. Payback is shown only where a cost and a defined annual "
                 "saving exist." + (" Where a rebate is shown, payback uses the cost after the rebate; confirm the rebate with the program before relying on it." if any(rebates.values()) else ""), small),
               P("Evidence: Bill-confirmed = read from a bill or calculated from clearly identified bill fields. "
@@ -1527,7 +1527,7 @@ def build_pdf(res, ctx, summary, params):
                   [P("Total estimated investment" + (" (after rebates)" if any(rebates.values()) else ""), cell), P(f"{cur} {tc:,.0f}", cell)],
                   [P("Combined annual saving (estimate)", cell), P(sv, cell)],
                   [P("Combined simple payback", cell), P(pb, cell)]]
-            S += [Spacer(1, 6), table(it, [10 * cm, 7 * cm]),
+            S += [Spacer(1, 6), KeepTogether([table(it, [10 * cm, 7 * cm])]),
                   P("Savings from different actions can overlap (for example solar and equipment measures "
                     "both reduce kWh), so the combined figure is an upper estimate.", small)]
     else:
@@ -1620,7 +1620,7 @@ def build_pdf(res, ctx, summary, params):
         notes.append("Some demand values were read from bill charts and are approximate (to the nearest 5 kVA).")
     if params.get("pf_target") and not K.get("kvar_to_099") and any(
             w in a["title"].lower() for a in res["actions"] for w in ("power factor", "capacitor")):
-        notes.append(f"Capacitor sizing uses a power factor target of {params['pf_target']}. "
+        notes.append(f"Capacitor sizing uses a power factor target of {params.get('pf_required') or params['pf_target']}. "
                      + ("Demand is treated as kVA unless the bill says kW." if MK.get_market(params.get("market"))["name"] == MK.INDIA
                         else "Demand is billed on kW, so the size is indicative; confirm it with a power analyzer."))
     if params.get("emission"):
