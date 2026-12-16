@@ -476,11 +476,10 @@ def us_actions(res, df, p, add):
             if det["found"]:
                 ex = excess_billed_demand(adj, z["billed_demand"], rate) if rate > 0 else None
                 mn = [z["month"].iloc[i] for i in det["months"]]
-                imp = (f" That is about {det['implied_pct']:.0f}% of an earlier peak in these bills (ratchets are usually "
-                       f"{RATCHET_RANGE[0]}% to {RATCHET_RANGE[1]}% of the highest demand in the previous 11 months)."
+                imp = (f" That is about {det['implied_pct']:.0f}% of an earlier peak in these bills; confirm the "
+                       "percentage and look-back period in the rate schedule."
                        if det["implied_pct"] else
-                       f" The peak that set it is before the first bill supplied; ratchets are usually {RATCHET_RANGE[0]}% to "
-                       f"{RATCHET_RANGE[1]}% of the highest demand in the previous 11 months. Add earlier bills to find it.")
+                       " The peak that set it is before the first bill supplied; add earlier bills to find it.")
                 if det["kind"] == "ratchet":
                     why = (f"Billed demand stayed at {det['floor']:,.0f} {dunit} from {mn[0]} to {mn[-1]} while recorded demand was "
                            f"lower, which is the signature of a ratchet clause.{imp} One demand spike can set the charge for "
