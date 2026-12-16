@@ -361,7 +361,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         rider_txt = (f" + riders and surcharges ({_r(tv['rider'].mean())} per kWh, constant in every bill)"
                      if float(tv["rider"].mean()) > 0 else "")
         value_txt = (f"Value of a solar kWh: energy charge + fuel / purchased-power adjustment{rider_txt}, giving "
-                     f"{_r(tv['v_c'].min())} to {_r(tv['v_c'].max())} per kWh, plus sales tax of {_r(tv['tax'].mean())} "
+                     f"{_r(tv['v_c'].min()) if _r(tv['v_c'].min()) == _r(tv['v_c'].max()) else _r(tv['v_c'].min()) + ' to ' + _r(tv['v_c'].max())} per kWh, plus sales tax of {_r(tv['tax'].mean())} "
                      "per kWh avoided. Demand charges are not counted, because solar cannot be relied on to lower the "
                      "monthly peak.")
     if user_kwp:
@@ -796,8 +796,8 @@ def _offhours(res, df, p, tv, unit, add):
     total_val = kwh * v
     why = (f"The logger shows the load falling only to about {off['off_kw']:.0f} kW {off['off_desc']}, against "
            f"{off['on_kw']:.0f} kW in operating hours. Over a year those off hours use about {kwh:,.0f} kWh, "
-           f"{share:.0%} of the {units_year:,.0f} {unit} a year in the bills, worth about {total_val:,.0f} at "
-           f"{_r(v)} per unit. Walk the plant at night and on the off day with the logger trace and switch off or "
+           f"{share:.0%} of the {units_year:,.0f} {unit} a year in the bills, worth about {'' if p.get('market', 'India') == 'India' else '$'}{total_val:,.0f} at "
+           f"{_r(v)} per unit. Walk the site at night and on the off day with the logger trace and switch off or "
            "idle compressors, fans, pumps, lighting, HVAC and standby equipment that do not need to run. "
            "This overlaps the compressed-air and HVAC actions.")
     detail = (f"Off-hours kW is the mean of the logger readings in the weekly hours whose mean load is below the midpoint "
@@ -815,7 +815,7 @@ def _offhours(res, df, p, tv, unit, add):
     res["findings"].append(("Needs verification",
                             f"Off-hours load: about {off['off_kw']:.0f} kW {off['off_desc']}, against {off['on_kw']:.0f} kW in "
                             f"operating hours. That is about {kwh:,.0f} kWh a year, {share:.0%} of use, worth about "
-                            f"{total_val:,.0f} a year at {_r(v)} per {unit}. Check what runs when the plant is closed."))
+                            f"{total_val:,.0f} a year at {_r(v)} per {unit}. Check what runs when the site is closed."))
 
 
 # ----------------------------------- entry point -----------------------------------
