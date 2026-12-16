@@ -404,11 +404,11 @@ def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_t
                 a_, b_ = z["month"].iloc[det["months"][0]], z["month"].iloc[det["months"][-1]]
                 out.append(dict(level="INFO", month=a_, msg=(
                     f"Billed demand stayed at {det['floor']:,.1f} from {a_} to {b_} while recorded demand was lower. That is the "
-                    f"signature of a {det['kind']} clause (ratchets are usually {USK.RATCHET_RANGE[0]}% to {USK.RATCHET_RANGE[1]}% of "
-                    "the highest demand in the previous 11 months). Confirm the clause in the rate schedule and find the peak that set it.")))
+                    f"signature of a {det['kind']} clause (the percentage and look-back period "
+                    "are set by the rate schedule). Confirm the clause in the rate schedule and find the peak that set it.")))
     if "tax_on_sale" in df.columns and df["tax_on_sale"].fillna(0).gt(0).any():
         out.append(dict(level="INFO", month=str(df["month"].iloc[-1]), msg=(
-            "The bills carry sales tax. Many states exempt a manufacturer's electricity when at least half of the meter's energy "
+            "The bills carry sales tax. If this site is a manufacturer, note that many states exempt a manufacturer's electricity when at least half of the meter's energy "
             "goes to production (see 'Sales tax and late fees').")))
     order = {"RED": 0, "AMBER": 1, "INFO": 2}
     out.sort(key=lambda x: (order[x["level"]], x["month"]))
@@ -968,7 +968,7 @@ def render_us_tools(res, cur="$", items=None, market="United States", area_unit=
                            f"a {det['kind']} clause is likely." + (f" It is about {det['implied_pct']:.0f}% of an earlier peak." if det["implied_pct"] else
                            " The peak that set it is before the first bill; add earlier bills."))
                 keep("Ratchet and minimum demand", [f"Billed demand held at {det['floor']:,.1f} for {len(m)} month(s): likely {det['kind']}. "
-                                                     f"Ratchets are usually {USK.RATCHET_RANGE[0]}% to {USK.RATCHET_RANGE[1]}% of the highest demand in the previous 11 months."])
+                                                     "The percentage and look-back period must be taken from the rate schedule."])
             else:
                 st.success("No flat billed-demand run above recorded demand: no ratchet or minimum is visible in these bills.")
         st.markdown("**What trimming a spike does to the ratchet**")
