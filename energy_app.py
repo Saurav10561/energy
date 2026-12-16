@@ -17,6 +17,26 @@ import energy_core as EC
 import auditor_ui
 import report_extras
 try:
+    import home_checks as HC
+    HAVE_CHECKS = True
+except ImportError:           # home_checks.py missing: the envelope checks are switched off
+    HAVE_CHECKS = False
+try:
+    import home_plan as HP
+    HAVE_PLAN = True
+except ImportError:           # home_plan.py missing: the home plan and plug-load sections are switched off
+    HAVE_PLAN = False
+try:
+    import rvalue as RV
+    HAVE_RVAL = True
+except ImportError:           # rvalue.py missing: the R-value calculator is switched off
+    HAVE_RVAL = False
+try:
+    import states_loader as SL
+    HAVE_STATES = True
+except (ImportError, OSError, ValueError):   # states_loader.py or states.json missing: the pre-check is switched off
+    HAVE_STATES = False
+try:
     from projection import project_series, backtest, make_projection_chart, METHOD_LABEL
     HAVE_PROJ = True
 except ImportError:          # projection.py missing: the report is built without the projection section
@@ -1078,6 +1098,14 @@ def build_xlsx(res, ctx):
             b = res["breakdown"].copy()
             b["item"] = b["item"].map(LABEL)
             b.to_excel(xw, sheet_name="Cost breakdown", index=False)
+        if HAVE_CHECKS:
+            _used = {"Monthly data", "Findings", "Actions", "Cost breakdown", "Projection"}
+            try:
+                for t_ in HC.export_tables(ctx.get("facility") or {}):
+                    if t_["xlsx"]:
+                        t_["df"].to_excel(xw, sheet_name=HC.sheet_name(t_["title"], _used), index=False)
+            except Exception:
+                pass          # the home sheets are extras; never block the main workbook
         if ctx.get("proj_on"):
             try:
                 pj = project_series(res, ctx["proj_months"], ctx["proj_change"])
@@ -1377,6 +1405,13 @@ def build_pdf(res, ctx, summary, params):
     S += [Paragraph("Key numbers", h2), g]
 
     costs = ctx.get("costs", {})
+    rebates = ctx.get("rebates", {}) or {}
+
+    def _cost(a_):
+        """(gross cost, rebate, net cost). A rebate never takes the net below zero."""
+        g_ = costs.get(a_["title"]) or a_.get("cost") or 0
+        r_ = min(float(rebates.get(a_["title"]) or 0), g_) if g_ else 0.0
+        return g_, r_, max(g_ - r_, 0.0)
     imgs = make_charts(res)
 
     S += [Paragraph("Scope and method", h2),
@@ -1440,10 +1475,10 @@ def build_pdf(res, ctx, summary, params):
         rows = [[Paragraph(h, cellb) for h in ("#", "Action", "Why", "Estimated saving", "Cost", "Payback",
                                                 "Effort", "Evidence")]]
         for i, a in enumerate(A, 1):
-            c = costs.get(a["title"]) or a.get("cost") or 0
+            g, rb, c = _cost(a)
             rows.append([P(i, cell), P(a["title"], cell), P(a["why"], cell), P(fmt_saving(a, cur), cell),
-                         P(f"{cur} {c:,.0f}" if c > 0 else "Not assessed", cell),
-                         P(payback_text(a, c) if c > 0 else "Not assessed", cell),
+                         P((f"{cur} {g:,.0f}" + (f" (rebate {cur} {rb:,.0f}, net {cur} {c:,.0f})" if rb else "")) if g > 0 else "Not assessed", cell),
+                         P(payback_text(a, c) if c > 0 else ("Covered by rebate" if g > 0 else "Not assessed"), cell),
                          P(a["effort"], cell), P(evidence_label(a), cell)])
         S += [KeepTogether([rec_head, table(rows, [0.8 * cm, 2.6 * cm, 3.0 * cm, 2.8 * cm, 1.9 * cm, 1.9 * cm, 1.6 * cm, 2.4 * cm], tight=True)])]
         S += [P("Order: quick wins first (little or no capital, saving not dependent on eligibility), then conditional "
@@ -1452,12 +1487,12 @@ def build_pdf(res, ctx, summary, params):
                 "actions follow.", small),
               P("Cost is the implementation estimate entered by the preparer. 'Not assessed' means an "
                 "implementation quotation is required. Payback is shown only where a cost and a defined annual "
-                "saving exist.", small),
+                "saving exist." + (" Where a rebate is shown, payback uses the cost after the rebate; confirm the rebate with the program before relying on it." if any(rebates.values()) else ""), small),
               P("Evidence: Bill-confirmed = read from a bill or calculated from clearly identified bill fields. "
                 "Indicative estimate = uses assumed inputs such as typical load shares, assumed shifts or "
                 "extrapolation from limited data. Requires validation = cannot be confirmed without further "
                 "records, measurements or tariff interpretation.", small)]
-        inv = [(a, costs.get(a["title"]) or a.get("cost") or 0) for a in A]
+        inv = [(a, _cost(a)[2]) for a in A]
         inv = [(a, c) for a, c in inv if c > 0 and a["kind"] == "annual" and a["hi"]]
         if inv:
             tc = sum(c for _, c in inv)
@@ -1466,7 +1501,7 @@ def build_pdf(res, ctx, summary, params):
             pb = f"{tc / hi_s * 12:.0f} months" if abs(hi_s - lo_s) < 1 or lo_s < 1 else \
                 f"{tc / hi_s * 12:.0f} to {tc / lo_s * 12:.0f} months"
             it = [[Paragraph(h, cellb) for h in ("Investment summary (actions with a cost entered)", "")],
-                  [P("Total estimated investment", cell), P(f"{cur} {tc:,.0f}", cell)],
+                  [P("Total estimated investment" + (" (after rebates)" if any(rebates.values()) else ""), cell), P(f"{cur} {tc:,.0f}", cell)],
                   [P("Combined annual saving (estimate)", cell), P(sv, cell)],
                   [P("Combined simple payback", cell), P(pb, cell)]]
             S += [Spacer(1, 6), table(it, [10 * cm, 7 * cm]),
@@ -1758,6 +1793,27 @@ def read_history(_client, name, data, market="India"):
     return _gemini_json(_client, name, data, MK.history_prompt(market, HISTORY_PROMPT))
 
 
+def _home_params():
+    """Plain-Python home inputs for the recommendations engine. Empty when the home sections were not used."""
+    hc = st.session_state.get("home_checks") or {}
+    out = {}
+    if hc.get("walk"):
+        out["home_walk"] = dict(hc["walk"])
+    rk = hc.get("ranking")
+    if rk is not None and len(rk):
+        out["home_ranking"] = [{"upgrade": r["Upgrade"], "cost": float(r["Cost"]), "rebate": float(r["Rebate"]),
+                                "annual_saving": None if pd.isna(r["Annual saving"]) else float(r["Annual saving"])}
+                               for _, r in rk.iterrows()]
+    rv = st.session_state.get("rvalue_gap") or {}
+    if rv.get("rows"):
+        out["home_rvalue"] = {"rows": [dict(x) for x in rv["rows"]], "add_material": rv.get("add_material", "")}
+    pc = st.session_state.get("home_precheck") or {}
+    if pc.get("flagged") and HAVE_STATES:
+        why = {b["id"]: b["why"] for b in SL.rebate_blockers()}
+        out["home_blockers"] = [{"id": i, "why": why.get(i, i)} for i in pc["flagged"]]
+    return out
+
+
 def show_audit(df):
     with st.expander("Tariff details (filled automatically from the bill when it prints them)"):
         energy_rate = st.number_input("Energy charge per unit (0 = use the bill)", min_value=0.0, value=0.0)
@@ -1804,6 +1860,259 @@ def show_audit(df):
             ("has_hvac", "Is the space heated or cooled?"), ("has_chargers", "Electric forklift chargers?"),
             ("has_docks", "Loading dock doors?"))}
 
+    with st.expander("Home pre-check: rebate blockers and state programs (optional)"):
+        if not HAVE_STATES:
+            st.info("states_loader.py or states.json was not found, so this section is switched off.")
+        else:
+            st.caption("Things that can stop a rebate or an insulation job. Answer before you book an audit or a contractor.")
+            _all = SL.all_states()
+            _codes = [""] + sorted(_all, key=lambda c: _all[c]["name"])
+            pc_state = st.selectbox("State", _codes, key="pc_state",
+                                    format_func=lambda c: "Not selected" if not c else _all[c]["name"] + ("" if _all[c].get("researched") else " (no rebate data yet)"))
+            pc_answers, pc_flagged = {}, []
+            for b in SL.rebate_blockers():
+                ans = st.selectbox(b["question"], ["Not checked", "Yes", "No", "Not sure"], key="pc_" + b["id"])
+                pc_answers[b["id"]] = ans
+                if b["id"] == "prior_work":
+                    hit = ans == "Yes"      # for this question only "Yes" is the problem
+                else:
+                    hit = ans in ("Yes", "Not sure")
+                if hit:
+                    pc_flagged.append(b)
+                    st.warning(b["why"])
+            st.markdown("**Upgrades that often do not pay back**")
+            pc_steam = st.checkbox("Steam heat, and the basement is warm from the pipes", key="pc_steam")
+            pc_attic = st.checkbox("Unfinished attic, and the attic floor is already insulated to target", key="pc_attic")
+            _skip = {r["id"]: r["advice"] for r in SL.skip_rules()}
+            if pc_steam:
+                st.info(_skip["steam_pipes_warm_basement"])
+            if pc_attic:
+                st.info(_skip["rafters_over_insulated_floor"])
+            if pc_state:
+                st.markdown("**Programs in this state**")
+                for level, text in SL.program_lines(pc_state):
+                    {"ok": st.success, "warn": st.warning}.get(level, st.info)(text)
+                _st = SL.get_state(pc_state) or {}
+                _t = _st.get("attic_target_r")
+                if isinstance(_t, dict) and _t.get("value"):
+                    st.caption(f"Attic insulation target used here: R-{_t['value']} ({_t.get('status', 'verify')}). {_t.get('source', '')}")
+            with st.popover("Suggested order of work"):
+                for i, step in enumerate(SL.baby_steps(), 1):
+                    st.write(f"{i}. {step}")
+            if pc_flagged:
+                st.error(f"{len(pc_flagged)} item(s) could block a rebate or an insulation job. Sort these out first.")
+            st.session_state["home_precheck"] = {"state": pc_state, "answers": pc_answers,
+                                                 "flagged": [b["id"] for b in pc_flagged],
+                                                 "skip": (["steam_pipes_warm_basement"] if pc_steam else []) +
+                                                         (["rafters_over_insulated_floor"] if pc_attic else [])}
+
+    with st.expander("R-value gap calculator (optional)"):
+        if not HAVE_RVAL:
+            st.info("rvalue.py was not found, so this section is switched off.")
+        else:
+            st.caption("Enter what is there now. R-per-inch values are typical figures; the product label wins. "
+                       "Layers of different materials are not added together, so enter the main layer.")
+            _tgt = None
+            if HAVE_STATES:
+                _t = ((SL.get_state(st.session_state.get("pc_state")) or {}).get("attic_target_r"))
+                if isinstance(_t, dict) and _t.get("value"):
+                    _tgt = float(_t["value"])
+            if _tgt:
+                st.caption(f"Attic floor target taken from the state selected in the pre-check: R-{_tgt:g} (verify against your local code).")
+            else:
+                st.caption("No state target available. Type a target R-value in each row, or pick a state in the pre-check above.")
+            rv_add = st.selectbox("Material you would add", RV.ADD_MATERIALS, key="rv_add")
+            rv_cond = st.selectbox("Condition of the existing insulation", list(RV.CONDITION), key="rv_cond")
+            rv_edit = st.data_editor(
+                pd.DataFrame({"component": ["Attic floor"], "material": ["Blown cellulose"],
+                              "depth_in": [None], "target_r": [0.0]}),
+                num_rows="dynamic", key="rv_editor",
+                column_config={
+                    "component": st.column_config.SelectboxColumn("Where", options=RV.COMPONENTS),
+                    "material": st.column_config.SelectboxColumn("Existing material", options=RV.MATERIALS),
+                    "depth_in": st.column_config.NumberColumn("Depth (in)", min_value=0.0),
+                    "target_r": st.column_config.NumberColumn("Target R (0 = use default)", min_value=0.0)})
+            rv_rows = RV.gap_table(rv_edit.to_dict("records"), rv_add, rv_cond, _tgt)
+            if rv_rows:
+                st.dataframe(pd.DataFrame(rv_rows).rename(columns={
+                    "component": "Where", "material": "Material", "depth_in": "Depth (in)", "current_r": "Current R",
+                    "target_r": "Target R", "gap_r": "Gap (R)", "add_inches": f"Add ({rv_add}, in)", "status": "Status"}),
+                    hide_index=True)
+                st.caption("Do not block soffit vents or roof vents when adding attic insulation.")
+                if "vermiculite" in ((st.session_state.get("home_precheck") or {}).get("flagged") or []):
+                    st.warning("The pre-check flagged vermiculite. Sort that out before adding insulation.")
+            st.session_state["rvalue_gap"] = {"rows": rv_rows, "add_material": rv_add, "condition": rv_cond}
+
+    with st.expander("Old-house mode, baby-step plan and opportunity triggers (optional)"):
+        if not HAVE_PLAN:
+            st.info("home_plan.py was not found, so this section is switched off.")
+        else:
+            hp_year = st.number_input("Year built (0 = not sure)", min_value=0, max_value=2100, value=0, step=1, key="hp_year")
+            hp_wall = st.selectbox("Wall insulation", HP.WALLS, key="hp_wall")
+            hp_heat = st.selectbox("Heating", HP.HEATING, key="hp_heat")
+            hp_win = st.selectbox("Windows", HP.WINDOWS, key="hp_win")
+            hp_warm = st.checkbox("Basement is warm from the heating pipes", key="hp_warm")
+            hp_notes = HP.old_house_notes(hp_year, hp_wall, hp_heat, hp_win, hp_warm)
+            for n_ in hp_notes:
+                (st.warning if n_["level"] == "warn" else st.info)(n_["text"])
+            hp_trig = st.multiselect("Is something failing or open? Pick it for what to do at the same time",
+                                     list(HP.TRIGGERS), key="hp_trig")
+            for t_ in hp_trig:
+                st.markdown(f"**{t_}**")
+                for item_ in HP.TRIGGERS[t_]:
+                    st.write("- " + item_)
+            st.markdown("**Baby-step plan** (enter your own cost for each step and tick what is done)")
+            hp_plan = st.data_editor(
+                pd.DataFrame({"step": [s["step"] for s in HP.BABY_STEPS], "unlocks": [s["unlocks"] for s in HP.BABY_STEPS],
+                              "cost": [0.0] * len(HP.BABY_STEPS), "done": [False] * len(HP.BABY_STEPS)}),
+                disabled=["step", "unlocks"], hide_index=True, key="hp_plan",
+                column_config={"cost": st.column_config.NumberColumn("Cost", min_value=0.0),
+                               "done": st.column_config.CheckboxColumn("Done")})
+            hp_left = hp_plan[~hp_plan["done"].astype(bool)]
+            if len(hp_left):
+                st.info(f"Next step: {hp_left.iloc[0]['step']}. {hp_left.iloc[0]['unlocks']} "
+                        f"Cost left across open steps: {float(hp_left['cost'].fillna(0).sum()):,.0f}.")
+            else:
+                st.success("All steps are marked done.")
+            st.session_state["home_plan"] = {
+                "year": int(hp_year), "walls": hp_wall, "heating": hp_heat, "windows": hp_win,
+                "notes": [n_["text"] for n_ in hp_notes],
+                "triggers": {t_: HP.TRIGGERS[t_] for t_ in hp_trig},
+                "steps": hp_plan.fillna({"cost": 0.0}).to_dict("records")}
+
+    with st.expander("Plug-load and circuit-monitor import (optional)"):
+        if not HAVE_PLAN:
+            st.info("home_plan.py was not found, so this section is switched off.")
+        else:
+            st.caption("Upload a CSV exported from a circuit monitor. It works with a time column plus one column per "
+                       "device, or with device and usage columns. Choose what the numbers mean below.")
+            pl_file = st.file_uploader("Monitor CSV", type="csv", key="pl_file")
+            pl_units = st.selectbox("Values in the file are", ["kWh per interval", "Average kW"], key="pl_units")
+            pl_rate = st.number_input("Price per kWh (0 = hide cost)", min_value=0.0, value=0.0, key="pl_rate")
+            st.session_state["plug_loads"] = None
+            if pl_file is not None:
+                try:
+                    pl_df, pl_notes = HP.parse_loads(pl_file.getvalue(), pl_units)
+                    show = pl_df.rename(columns={"device": "Device", "avg_w": "Average W", "standby_w": "Standby W (low 5%)",
+                                                 "kwh_year": "kWh a year", "share_pct": "Share %"}).round(1)
+                    if pl_rate:
+                        show["Cost a year"] = (pl_df["kwh_year"] * pl_rate).round(0)
+                    st.dataframe(show, hide_index=True)
+                    st.bar_chart(pl_df.set_index("device")["kwh_year"])
+                    for n_ in pl_notes:
+                        st.caption(n_)
+                    st.session_state["plug_loads"] = {"rows": pl_df.to_dict("records"), "notes": pl_notes, "rate": float(pl_rate)}
+                except Exception as e:
+                    st.error(f"Could not read this file: {e}")
+
+    with st.expander("Home walk-through and checklists (optional)"):
+        if not HAVE_CHECKS:
+            st.info("home_checks.py was not found, so this section is switched off.")
+        else:
+            _cc = lambda **k: {"item": st.column_config.TextColumn("Item"),
+                               "status": st.column_config.SelectboxColumn("Status", options=HC.STATUS),
+                               "notes": st.column_config.TextColumn("Notes")}
+            st.markdown("**Walk-through** (each Yes adds a recommendation)")
+            hc_walk = {k_: st.selectbox(q_, ["Not checked", "Yes", "No"], key="hw_" + k_) for k_, q_, _r in HC.WALK}
+            hc_recs = HC.walk_recs(hc_walk)
+            for r_ in hc_recs:
+                st.info(r_)
+            st.markdown("**Air-sealing checklist**")
+            hc_air = st.data_editor(pd.DataFrame({"item": HC.AIR_SEAL, "status": ["Not checked"] * len(HC.AIR_SEAL),
+                                                  "notes": [""] * len(HC.AIR_SEAL)}),
+                                    disabled=["item"], hide_index=True, key="hc_air", column_config=_cc())
+            st.markdown("**Attic checklist**")
+            st.caption("Do not block soffit vents or roof vents when adding insulation.")
+            hc_attic = st.data_editor(pd.DataFrame({"item": HC.ATTIC, "status": ["Not checked"] * len(HC.ATTIC),
+                                                    "notes": [""] * len(HC.ATTIC)}),
+                                      disabled=["item"], hide_index=True, key="hc_attic", column_config=_cc())
+            st.markdown("**Window assessment** (add a row per window or group)")
+            hc_win_in = st.data_editor(
+                pd.DataFrame({"location": [""], "pane": ["Single pane"], "condition": ["Good"]}),
+                num_rows="dynamic", hide_index=True, key="hc_win",
+                column_config={"location": st.column_config.TextColumn("Window"),
+                               "pane": st.column_config.SelectboxColumn("Glazing", options=HC.PANES),
+                               "condition": st.column_config.SelectboxColumn("Condition", options=HC.CONDITIONS)})
+            hc_win = HC.window_table(hc_win_in)
+            if len(hc_win):
+                st.dataframe(hc_win, hide_index=True)
+
+    with st.expander("Test logs and hot spots (optional)"):
+        if not HAVE_CHECKS:
+            st.info("home_checks.py was not found, so this section is switched off.")
+        else:
+            st.markdown("**Blower door log**")
+            hc_vol = st.number_input("House volume in cubic feet (floor area times ceiling height)", min_value=0.0,
+                                     value=0.0, key="hc_vol")
+            hc_bl_in = st.data_editor(
+                pd.DataFrame({"date": [""], "stage": ["Before"], "cfm50": [None]}), num_rows="dynamic", hide_index=True,
+                key="hc_bl", column_config={"date": st.column_config.TextColumn("Date"),
+                                            "stage": st.column_config.SelectboxColumn("Stage", options=["Before", "After"]),
+                                            "cfm50": st.column_config.NumberColumn("CFM50", min_value=0.0)})
+            hc_bl = HC.blower_table(hc_bl_in, hc_vol)
+            if len(hc_bl):
+                st.dataframe(hc_bl, hide_index=True)
+                if hc_vol <= 0:
+                    st.caption("Enter the house volume to get ACH50.")
+                if HC.blower_summary(hc_bl):
+                    st.success(HC.blower_summary(hc_bl))
+            st.markdown("**Duct leakage log**")
+            hc_area = st.number_input("Conditioned floor area (sq ft)", min_value=0.0, value=0.0, key="hc_area")
+            hc_du_in = st.data_editor(
+                pd.DataFrame({"date": [""], "kind": ["Pressure test"], "finding": [""], "cfm25": [None], "fixed": [False]}),
+                num_rows="dynamic", hide_index=True, key="hc_duct",
+                column_config={"date": st.column_config.TextColumn("Date"),
+                               "kind": st.column_config.SelectboxColumn("Type", options=["Pressure test", "Thermal camera", "Visual check"]),
+                               "finding": st.column_config.TextColumn("Finding"),
+                               "cfm25": st.column_config.NumberColumn("CFM25 (if tested)", min_value=0.0),
+                               "fixed": st.column_config.CheckboxColumn("Fixed")})
+            hc_du = HC.duct_table(hc_du_in, hc_area)
+            if len(hc_du):
+                st.dataframe(hc_du, hide_index=True)
+                st.caption("Compare CFM25 per 100 sq ft with your local code or program limit.")
+            st.markdown("**Hot-spot tracker**")
+            hc_hs_in = st.data_editor(
+                pd.DataFrame({"room": [""], "problem": ["Too hot"], "severity": [3], "fixes": [""], "notes": [""]}),
+                num_rows="dynamic", hide_index=True, key="hc_hot",
+                column_config={"room": st.column_config.TextColumn("Room"),
+                               "problem": st.column_config.SelectboxColumn("Problem", options=["Too hot", "Too cold", "Drafty", "Humid"]),
+                               "severity": st.column_config.NumberColumn("Severity 1-5", min_value=1, max_value=5, step=1),
+                               "fixes": st.column_config.TextColumn("Fixes tried"),
+                               "notes": st.column_config.TextColumn("Notes")})
+            hc_hs = HC.hotspot_table(hc_hs_in)
+            st.caption("Attach photos under 'End use, benchmark and photos' and name each file after the room.")
+
+    with st.expander("Upgrade ranking, DIY vs pro and maintenance (optional)"):
+        if not HAVE_CHECKS:
+            st.info("home_checks.py was not found, so this section is switched off.")
+        else:
+            st.markdown("**Rank upgrades by payback** (enter your own cost and yearly saving)")
+            hc_rk_in = st.data_editor(
+                pd.DataFrame({"upgrade": ["Air sealing", "Attic insulation", "Storm windows"], "cost": [0.0] * 3,
+                              "rebate": [0.0] * 3, "annual_saving": [None] * 3}),
+                num_rows="dynamic", hide_index=True, key="hc_rank",
+                column_config={"upgrade": st.column_config.TextColumn("Upgrade"),
+                               "cost": st.column_config.NumberColumn("Cost", min_value=0.0),
+                               "rebate": st.column_config.NumberColumn("Rebate (confirmed in writing)", min_value=0.0),
+                               "annual_saving": st.column_config.NumberColumn("Saving a year", min_value=0.0)})
+            hc_rank = HC.rank_upgrades(hc_rk_in)
+            if len(hc_rank):
+                st.dataframe(hc_rank, hide_index=True)
+                st.caption("Payback is cost after rebate divided by yearly saving. Savings are your estimates, not measured.")
+            st.markdown("**DIY or pro?**")
+            st.dataframe(HC.DIY_VS_PRO, hide_index=True)
+            st.markdown("**Maintenance schedule**")
+            hc_mt = st.data_editor(HC.MAINTENANCE, num_rows="dynamic", hide_index=True, key="hc_maint",
+                                   column_config={"task": st.column_config.TextColumn("Task"),
+                                                  "every_months": st.column_config.NumberColumn("Every (months)", min_value=1, step=1)})
+            hc_start = st.date_input("First date", value=date.today(), key="hc_start")
+            st.download_button("Download reminders (.ics calendar file)", HC.maintenance_ics(hc_mt, hc_start),
+                               "home_maintenance.ics", "text/calendar", key="hc_ics")
+            st.session_state["home_checks"] = {
+                "walk": hc_walk, "walk_recs": hc_recs, "air": hc_air, "attic": hc_attic, "windows": hc_win, "blower": hc_bl,
+                "blower_summary": HC.blower_summary(hc_bl) if len(hc_bl) else "", "ducts": hc_du, "hotspots": hc_hs,
+                "ranking": hc_rank, "maintenance": hc_mt}
+
     with st.expander("Facility details for the report (blank shows as Not provided)"):
         facility = {"area_sqft": st.number_input("Floor area (sq ft)", min_value=0.0, key="fac_area")}
         for k, lab in (("description", "Building description"), ("hours", "Operating hours"), ("hvac", "HVAC systems"),
@@ -1822,6 +2131,12 @@ def show_audit(df):
         facility["files"] = [(f.name, f.getvalue()) for f in st.file_uploader(
             "Site photos and attachments", type=["png", "jpg", "jpeg", "pdf", "csv", "xlsx"],
             accept_multiple_files=True, key="site_files") or []]
+
+    facility["home_precheck"] = st.session_state.get("home_precheck")
+    facility["rvalue_gap"] = st.session_state.get("rvalue_gap")
+    facility["home_plan"] = st.session_state.get("home_plan")
+    facility["plug_loads"] = st.session_state.get("plug_loads")
+    facility["home_checks"] = st.session_state.get("home_checks")
 
     with st.expander("Advanced analysis (optional)"):
         pf_target = st.number_input("Target power factor", min_value=0.80, max_value=1.0, value=0.95, step=0.01)
@@ -1884,6 +2199,7 @@ def show_audit(df):
               "min_bill_kw": 0.0 if MKT["india_features"] else min_bill_kw,
               "pf_required": 0.0 if MKT["india_features"] else pf_required}
     params.update(walk)
+    params.update(_home_params())
     res = analyze(df, params)
     u = res["usage"]
     if u.empty:
@@ -1945,12 +2261,14 @@ def show_audit(df):
     st.divider()
     st.subheader("Final report")
     st.caption("Disclaimer: " + MK.disclaimer(MKT["name"]))
-    costs = {}
+    costs, rebates = {}, {}
     if res["actions"]:
         with st.expander("Estimated cost of each action (optional, gives payback in the report)"):
             for a in res["actions"]:
                 costs[a["title"]] = st.number_input(a["title"], min_value=0.0, value=float(a.get("cost") or 0),
                                                     key="cost_" + a["title"])
+                rebates[a["title"]] = st.number_input(f"Rebate or incentive for: {a['title']} (only if confirmed in writing)",
+                                                      min_value=0.0, value=0.0, key="reb_" + a["title"])
     if st.button("Generate final report (PDF)", type="primary"):
         if not client_name.strip() or not prepared_by.strip():
             st.error("Fill in Client name and Prepared by under 'Final report details'.")
@@ -1958,7 +2276,7 @@ def show_audit(df):
             ctx = {"client": client_name.strip(), "site": site.strip(),
                    "prepared_by": prepared_by.strip(),
                    "currency": re.sub(r"\d", "", currency).strip() or MKT["currency"],
-                   "tariff_notes": tariff_notes.strip(), "costs": costs,
+                   "tariff_notes": tariff_notes.strip(), "costs": costs, "rebates": rebates,
                    "company": company.strip(), "contact": contact.strip(),
                    "logo": logo_file.getvalue() if logo_file is not None else None,
                    "proj_on": bool(proj_on and HAVE_PROJ), "proj_months": int(proj_months),
