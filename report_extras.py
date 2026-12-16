@@ -46,8 +46,8 @@ def _effects(title):
             (("power factor",), "Capacitor safety, harmonics and over-correction"),
             (("compressed",), "Production air pressure during and after repairs"),
             (("solar",), "Roof structure, warranty, fire access and utility interconnection"),
-            (("led", "light"), "Light levels, glare and safety in aisles and docks"),
-            (("hvac",), "Worker comfort, heat stress and stored-goods temperature limits"),
+            (("led", "light"), "Light levels, glare and safety in work areas"),
+            (("hvac",), "Occupant comfort and ventilation"),
             (("charging",), "Forklift availability at the start of each shift"),
             (("demand",), "Effect of delayed starts on operations"),
             (("dock",), "Vehicle movement, safety and ventilation"),
@@ -63,7 +63,7 @@ def sections(res, ctx, params, h2, body, cell):
     def table(rows, widths):
         t = Table([[P(c) for c in r] for r in rows], colWidths=[w * cm for w in widths], repeatRows=1)
         t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cccccc")),
-                               ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef3f8")),
+                               ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e6e3dc")),
                                ("VALIGN", (0, 0), (-1, -1), "TOP")]))
         return t
 
@@ -141,6 +141,10 @@ def sections(res, ctx, params, h2, body, cell):
     S.append(table(rows, (1.7, 6, 2.8, 6.5)))
     S.append(P("Priority follows the order of the recommendations table. Agree the baseline period before any work.", body))
 
+    hc_in = f.get("home_checks") or {}
+    home = any(f.get(k) for k in ("home_precheck", "rvalue_gap", "home_plan", "plug_loads")) or any(
+        v != "Not checked" for v in (hc_in.get("walk") or {}).values())
+    mark = len(S)
     S.append(Paragraph("Home upgrade plan (as stated by the preparer)", h2))
     hp = f.get("home_plan") or {}
     if not hp:
@@ -254,6 +258,8 @@ def sections(res, ctx, params, h2, body, cell):
         S.append(P(HC.EXPECTATION_NOTE, body))
         S.append(P("Entries are the preparer's. Only logged tests (blower door, duct pressure) are measurements.", body))
 
+    if not home:
+        del S[mark:]
     S.append(Paragraph("Photos and attachments", h2))
     files = f.get("files") or []
     if not files:
