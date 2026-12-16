@@ -142,8 +142,10 @@ def sections(res, ctx, params, h2, body, cell):
     S.append(P("Priority follows the order of the recommendations table. Agree the baseline period before any work.", body))
 
     hc_in = f.get("home_checks") or {}
-    home = any(f.get(k) for k in ("home_precheck", "rvalue_gap", "home_plan", "plug_loads")) or any(
-        v != "Not checked" for v in (hc_in.get("walk") or {}).values())
+    pc_in = f.get("home_precheck") or {}
+    home = bool(pc_in.get("flagged") or pc_in.get("skip") or (f.get("rvalue_gap") or {}).get("rows")
+                or f.get("home_plan") or f.get("plug_loads")) or any(
+        v != "Not checked" for d_ in (pc_in.get("answers"), hc_in.get("walk")) for v in (d_ or {}).values())
     mark = len(S)
     S.append(Paragraph("Home upgrade plan (as stated by the preparer)", h2))
     hp = f.get("home_plan") or {}
