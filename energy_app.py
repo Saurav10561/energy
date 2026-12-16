@@ -667,7 +667,7 @@ def analyze(df, p, temp_fn=None):
                 if r2 >= 0.3:
                     way = "more" if slope > 0 else "less"
                     F.append((CHECK, f"Temperature explains about {r2 * 100:.0f}% of the month-to-month "
-                                     f"change in daily usage ({len(w)} months). Each 1 C warmer goes with "
+                                     f"change in daily usage ({len(w)} months). Each 1 C (1.8 F) warmer goes with "
                                      f"about {abs(slope):.1f} {unit}/day {way}."))
                     resid = y - fit
                     sd = resid.std(ddof=1)
@@ -931,7 +931,7 @@ def extend(res, df, p):
     if len(d):
         r = d.loc[d["power_factor"].idxmin()]
         pf = r["power_factor"] / 100 if r["power_factor"] > 1.5 else r["power_factor"]
-        target = p.get("pf_target") or 0.95
+        target = p.get("pf_required") or p.get("pf_target") or 0.95
         _req = float(p.get("pf_required") or 0)
         if 0 < pf < target and not (_req > 0 and pf >= _req):    # no penalty at the utility's minimum: no capacitor sizing
             kw = r["max_demand_kva"] if str(r.get("demand_unit", "")).lower() == "kw" else r["max_demand_kva"] * pf
@@ -1188,14 +1188,14 @@ def build_summary(res, ctx):
             bits.append(f"{part('assumed')} rests on assumed shares or percentage cuts and needs measurement")
         if tot["conditional"][1] > 0:
             bits.append(f"{part('conditional')} depends on eligibility, tariff rules or the site (for example "
-                        "rooftop solar or a sales-tax exemption) and needs checking")
+                        "rooftop solar) and needs checking")
         if bits:
             s += " Of that, " + "; ".join(bits) + "."
         qlo, qhi = quick_win_totals(A)
         sol = solar_share_of_total(A, stax)
         if sol and hi > 0 and qhi > 0:
             s += (f" Solar is {sol[1] / hi * 100:.0f}% of that headline at its high case and has a long payback; the actions "
-                  f"to start with (everything except solar and the sales-tax exemption) are worth {part_rng(qlo, qhi, cur)} "
+                  f"to start with (everything except solar and any conditional tax item) are worth {part_rng(qlo, qhi, cur)} "
                   "per year.")
     elif A:
         s += (f" {len(A)} action(s) are recommended, but a saving could not be quantified with the "
@@ -1244,13 +1244,13 @@ def make_charts(res):
 
     if len(u) >= 3:
         fig, ax = plt.subplots(figsize=(7.2, 2.9))
-        ax.bar(u["month"], u["units"], color="#1f4e79")
+        ax.bar(u["month"], u["units"], color="#4a4a4a")
         finish(fig, ax, "usage", unit)
     elif len(u) >= 1 and u[["tod_a_units", "tod_b_units", "tod_c_units", "tod_d_units"]].notna().all(axis=1).any():
         z = u[["tod_a_units", "tod_b_units", "tod_c_units", "tod_d_units"]].dropna().iloc[-1]
         names = ["A  00:00-06:00", "B  06:00-09:00", "C  09:00-17:00", "D  17:00-24:00"]
         fig, ax = plt.subplots(figsize=(7.2, 2.4))
-        bars = ax.barh(names[::-1], list(z.values)[::-1], color=["#c0504d", "#4f8f3f", "#9bbb59", "#1f4e79"])
+        bars = ax.barh(names[::-1], list(z.values)[::-1], color=["#c0504d", "#4f8f3f", "#9bbb59", "#4a4a4a"])
         tot = float(z.sum())
         for b, v in zip(bars, list(z.values)[::-1]):
             ax.text(v, b.get_y() + b.get_height() / 2, f"  {v:,.0f} ({v / tot * 100:.0f}%)", va="center", fontsize=8)
@@ -1265,7 +1265,7 @@ def make_charts(res):
     if bd is not None and len(bd):
         b = bd[bd["amount"] > 0].sort_values("amount")
         fig, ax = plt.subplots(figsize=(7.2, 2.6))
-        ax.barh([LABEL[i] for i in b["item"]], b["amount"], color="#1f4e79")
+        ax.barh([LABEL[i] for i in b["item"]], b["amount"], color="#4a4a4a")
         finish(fig, ax, "breakdown", None, rotate=False)
     if u["lf_bill"].notna().sum() >= 3:
         fig, ax = plt.subplots(figsize=(7.2, 2.6))
@@ -1281,6 +1281,22 @@ def make_charts(res):
     return imgs
 
 
+NEXT_STEPS = (
+    ("off-hours", "Walk the building after closing on one weekday and one weekend day. List every running load, its owner and the reason it is on."),
+    ("demand peak", "Obtain 15-minute interval data, identify the loads running at the monthly peak and stagger their start times by at least 15 minutes."),
+    ("lighting", "Count fittings by room, wattage and daily hours, then request two quotations on that schedule."),
+    ("power factor", "Have an electrician record power factor at the main incomer for one week and size the capacitor bank from that record."),
+    ("solar", "Commission a roof structural check and obtain an installer quotation and the utility's export and interconnection rules."),
+    ("ratchet", "Confirm the ratchet clause in the rate schedule and put a written start-up sequence in place for large equipment."),
+    ("sub-meter", "Meter the lighting circuit and the largest equipment feeders for one full billing cycle."),
+    ("hvac", "Record each unit's start time, stop time and setpoint and compare them with occupied hours."))
+
+
+def next_step(title):
+    t = str(title).lower()
+    return next((v for k, v in NEXT_STEPS if k in t), "Verify on site and obtain a quotation before approval.")
+
+
 def build_pdf(res, ctx, summary, params):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
@@ -1291,19 +1307,19 @@ def build_pdf(res, ctx, summary, params):
                                     Table, TableStyle)
 
     cur, t, cov, K, A, unit = ctx["currency"], res["totals"], res["coverage"], res["kpi"], res["actions"], res["unit"]
-    NAVY = colors.HexColor("#1f4e79")
+    NAVY = colors.HexColor("#222222")
     ss = getSampleStyleSheet()
-    body = ParagraphStyle("b", parent=ss["BodyText"], fontSize=9.5, leading=13.5)
+    body = ParagraphStyle("b", parent=ss["BodyText"], fontName="Times-Roman", fontSize=10.5, leading=14.5)
     small = ParagraphStyle("s", parent=body, fontSize=8, leading=10.5, textColor=colors.HexColor("#555555"))
-    cell = ParagraphStyle("c", parent=body, fontSize=8.5, leading=11)
-    cellb = ParagraphStyle("cb", parent=cell, fontName="Helvetica-Bold", textColor=colors.white)
-    h1 = ParagraphStyle("h1", parent=ss["Title"], fontSize=22, leading=26, textColor=NAVY, alignment=0)
-    h2 = ParagraphStyle("h2", parent=ss["Heading2"], fontSize=13, textColor=NAVY, spaceBefore=12, spaceAfter=5)
+    cell = ParagraphStyle("c", parent=body, fontSize=9.5, leading=12)
+    cellb = ParagraphStyle("cb", parent=cell, fontName="Times-Bold", textColor=colors.black)
+    h1 = ParagraphStyle("h1", parent=ss["Title"], fontName="Times-Bold", fontSize=20, leading=24, textColor=NAVY, alignment=0)
+    h2 = ParagraphStyle("h2", parent=ss["Heading2"], fontName="Times-Bold", fontSize=13, textColor=NAVY, spaceBefore=14, spaceAfter=5)
     P = lambda x, st=body: Paragraph(escape(str(x)), st)
 
     def footer(c, d):
         c.saveState()
-        c.setFont("Helvetica", 8)
+        c.setFont("Times-Roman", 8)
         c.setFillColor(colors.HexColor("#777777"))
         c.drawString(2 * cm, 1.2 * cm, f"Bill-Based Energy Review | {ctx['client']}"
                      + (f" | {ctx['company']}" if ctx.get("company") else ""))
@@ -1319,7 +1335,7 @@ def build_pdf(res, ctx, summary, params):
         if tight:          # narrow columns: less side padding so words such as 'assessed' and 'validation' never split
             st += [("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]
         if header:
-            st += [("BACKGROUND", (0, 0), (-1, 0), NAVY)]
+            st += [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e6e3dc"))]
         tb.setStyle(TableStyle(st))
         return tb
 
@@ -1351,7 +1367,7 @@ def build_pdf(res, ctx, summary, params):
     meta += [["Date", date.today().strftime("%d %b %Y")], ["Data confidence", f"{conf_label}. {confidence_reason(res)}"]]
     mt = Table([[P(a, cell), P(b, cell)] for a, b in meta], colWidths=[3 * cm, 14 * cm])
     mt.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#dddddd")),
-                            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#eef3f8"))]))
+                            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#efede8"))]))
     S += [mt]
 
     S += [Paragraph("Executive summary", h2), P(summary)]
@@ -1391,13 +1407,13 @@ def build_pdf(res, ctx, summary, params):
     kp.insert(1, ("Billing months reviewed", f"{cov['n_months']}"))
     n_pad = (-len(kp)) % 3
     kp += [("", "")] * n_pad
-    big = ParagraphStyle("big", parent=body, fontSize=13, leading=16, fontName="Helvetica-Bold", textColor=NAVY)
+    big = ParagraphStyle("big", parent=body, fontSize=13, leading=16, fontName="Times-Bold", textColor=NAVY)
     grid = [[[Paragraph(escape(kp[i + j][1]), big), Paragraph(escape(kp[i + j][0]), small)] for j in range(3)]
             for i in range(0, len(kp), 3)]
     g = Table(grid, colWidths=[5.67 * cm] * 3)
     g.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor("#cccccc")),
                            ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cccccc")),
-                           ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f6f9fc")),
+                           ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f7f6f3")),
                            ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
     if n_pad:
         last_row = len(grid) - 1
@@ -1467,20 +1483,27 @@ def build_pdf(res, ctx, summary, params):
     for tag, title in ((OK, "Confirmed from the bills"), (CHECK, "Needs verification before acting")):
         items = [x for tg, x in res["findings"] if tg == tag]
         if items:
-            S += [Paragraph(title, ParagraphStyle("h3", parent=body, fontName="Helvetica-Bold", spaceBefore=4))]
+            S += [Paragraph(title, ParagraphStyle("h3", parent=body, fontName="Times-Bold", spaceBefore=4))]
             S += [Paragraph("&bull; " + escape(x), body) for x in items]
 
-    rec_head = Paragraph("Recommendations (quick wins first)", h2)
+    rec_head = Paragraph("Recommendations (in order of priority)", h2)
     if A:
-        rows = [[Paragraph(h, cellb) for h in ("#", "Action", "Why", "Estimated saving", "Cost", "Payback",
-                                                "Effort", "Evidence")]]
+        S += [rec_head]
+        h3 = ParagraphStyle("rh", parent=body, fontName="Times-Bold", fontSize=11, spaceBefore=10, spaceAfter=3)
         for i, a in enumerate(A, 1):
             g, rb, c = _cost(a)
-            rows.append([P(i, cell), P(a["title"], cell), P(a["why"], cell), P(fmt_saving(a, cur), cell),
-                         P((f"{cur} {g:,.0f}" + (f" (rebate {cur} {rb:,.0f}, net {cur} {c:,.0f})" if rb else "")) if g > 0 else "Not assessed", cell),
-                         P(payback_text(a, c) if c > 0 else ("Covered by rebate" if g > 0 else "Not assessed"), cell),
-                         P(a["effort"], cell), P(evidence_label(a), cell)])
-        S += [KeepTogether([rec_head, table(rows, [0.8 * cm, 2.6 * cm, 3.0 * cm, 2.8 * cm, 1.9 * cm, 1.9 * cm, 1.6 * cm, 2.4 * cm], tight=True)])]
+            cost_txt = ((f"{cur} {g:,.0f}" + (f" (rebate {cur} {rb:,.0f}, net {cur} {c:,.0f})" if rb else ""))
+                        if g > 0 else "Quotation required")
+            pay = payback_text(a, c) if c > 0 else ("Covered by rebate" if g > 0 else "Pending quotation")
+            facts = Table([[P(k, cell), P(v, cell)] for k, v in (
+                ("Estimated saving", fmt_saving(a, cur)), ("Implementation cost", cost_txt), ("Simple payback", pay),
+                ("Effort / basis", f"{a['effort']} / {evidence_label(a)}"), ("Action required", next_step(a["title"])))],
+                colWidths=[3.8 * cm, 13.2 * cm])
+            facts.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                       ("LINEABOVE", (0, 0), (-1, -1), 0.3, colors.HexColor("#bbbbbb")),
+                                       ("LINEBELOW", (0, -1), (-1, -1), 0.3, colors.HexColor("#bbbbbb")),
+                                       ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#efede8"))]))
+            S += [KeepTogether([P(f"{i}. {a['title']}", h3), P(a["why"]), Spacer(1, 4), facts])]
         S += [P("Order: quick wins first (little or no capital, saving not dependent on eligibility), then conditional "
                 "items (the low case is zero or depends on eligibility), then capital items that take longer than "
                 "7 years to repay. Within each group the larger estimated saving comes first. One-off and unquantified "
