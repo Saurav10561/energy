@@ -196,9 +196,9 @@ def make_projection_chart(res, proj, unit):
     import matplotlib.pyplot as plt
     t, _ = _tables(res["usage"])
     fig, ax = plt.subplots(figsize=(7.2, 2.9))
-    ax.bar(t["month"], t["units"], color="#1f4e79", label="Actual")
-    ax.plot(proj["month"], proj["units_mid"], marker="o", color="#c0504d", label="Projected")
-    ax.fill_between(proj["month"], proj["units_low"], proj["units_high"], color="#c0504d", alpha=0.2, label="Range")
+    ax.bar(t["month"], t["units"], color="#4a4a4a", label="Actual")
+    ax.plot(proj["month"], proj["units_mid"], marker="o", color="#8b3a2f", label="Projected")
+    ax.fill_between(proj["month"], proj["units_low"], proj["units_high"], color="#8b3a2f", alpha=0.2, label="Range")
     for sp in ("top", "right"):
         ax.spines[sp].set_visible(False)
     ax.set_ylabel(unit, fontsize=9)
