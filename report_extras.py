@@ -146,6 +146,7 @@ def sections(res, ctx, params, h2, body, cell):
     home = bool(pc_in.get("flagged") or pc_in.get("skip") or (f.get("rvalue_gap") or {}).get("rows")
                 or f.get("home_plan") or f.get("plug_loads")) or any(
         v != "Not checked" for d_ in (pc_in.get("answers"), hc_in.get("walk")) for v in (d_ or {}).values())
+    home = bool(f.get("home_in_report")) and home       # home sections only when the preparer asks for them
     mark = len(S)
     S.append(Paragraph("Home upgrade plan (as stated by the preparer)", h2))
     hp = f.get("home_plan") or {}
