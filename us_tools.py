@@ -549,6 +549,17 @@ US_SECTIONS = ["Bill audit (error check)", "Demand charges and peak shaving", "T
                "Audit scope and programme checklist"]
 
 
+def _pf_tail(res):
+    """Say whether the bills carry the power factor penalty as its own line."""
+    try:
+        d_ = res.get("_df")
+        if d_ is not None and "pf_adjustment" in d_.columns and float(d_["pf_adjustment"].fillna(0).clip(lower=0).sum()) > 0:
+            return "The bills also show a separate power factor adjustment line; compare it with this table."
+    except Exception:
+        pass
+    return "On these bills the penalty is applied through billed demand, not as a separate line."
+
+
 def render_us_tools(res, cur="$", items=None, market="United States", area_unit="sq ft"):
     """Streamlit UI. Stores a short summary of each tool used in res['extra_sections'] (the PDF prints them)."""
     import streamlit as st
@@ -935,7 +946,20 @@ def render_us_tools(res, cur="$", items=None, market="United States", area_unit=
                                   float(params.get("pf_required") or 0.0), 0.01, key="us_pf_req")
             basis = c3.selectbox("Demand billed on", ["kW", "kVA"], index=0 if dem_unit == "kW" else 1, key="us_pf_basis")
             if basis == "kW" and req > 0 and rate > 0:
-                t = USK.pf_table(d["max_demand_kva"], d["power_factor"], req, rate, d["month"])
+                t = None
+                try:        # each bill month at the rate printed on that bill, unless the preparer typed a different rate
+                    _df = res.get("_df")
+                    if _df is not None and "demand_rate" in _df.columns and abs(rate - float(params.get("demand_rate") or 0)) < 1e-9:
+                        _m = _df.drop_duplicates("month").set_index("month")["demand_rate"]
+                        _r = d["month"].map(_m).fillna(rate).astype(float)
+                        t = pd.concat([USK.pf_table(g["max_demand_kva"], g["power_factor"], req, float(rt), g["month"])
+                                       for rt, g in d.groupby(_r)], ignore_index=True)
+                        if "month" in t.columns:
+                            t = t.sort_values("month", ignore_index=True)
+                except Exception:
+                    t = None
+                if t is None:
+                    t = USK.pf_table(d["max_demand_kva"], d["power_factor"], req, rate, d["month"])
                 st.dataframe(t.round(2), hide_index=True)
                 tot = float(t["penalty"].sum())
                 w = d.loc[d["power_factor"].idxmin()]
@@ -945,7 +969,7 @@ def render_us_tools(res, cur="$", items=None, market="United States", area_unit=
                 st.caption("Ignores the ratchet, so it is conservative. Confirm sizing with a power analyser; correct to the minimum, not above it.")
                 keep("Power factor and billing demand",
                      [f"Power factor below the {req:.2f} minimum added about {money(tot)} to demand charges over {len(t)} month(s); "
-                      f"about {kv:.0f} kVAr of capacitors would correct the worst month. Penalty is not printed on the bill."] + USK.PF_NOTES[1:3],
+                      f"about {kv:.0f} kVAr of capacitors would correct the worst month. " + _pf_tail(res)] + USK.PF_NOTES[1:3],
                      t.round(2))
             elif basis == "kVA" and rate > 0:
                 pen = sum(EC.pf_penalty_kva_billed(float(a_), float(b_), rate) for a_, b_ in zip(d["max_demand_kva"], d["power_factor"]))
