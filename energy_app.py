@@ -1,3 +1,4 @@
+
 import io
 import json
 import re
@@ -1092,7 +1093,7 @@ def build_xlsx(res, ctx):
         u[cols].to_excel(xw, sheet_name="Monthly data", index=False)
         pd.DataFrame(res["findings"], columns=["Status", "Finding"]).to_excel(xw, sheet_name="Findings", index=False)
         pd.DataFrame([{"Action": a["title"], "Why": a["why"], "Saving": fmt_saving(a, ctx["currency"]),
-                       "Effort": a["effort"], "Status": a["tag"], "Evidence": evidence_label(a), "Cost": a.get("cost"),
+                       "Status": a["tag"], "Evidence": evidence_label(a), "Cost": a.get("cost"),
                        "How calculated": a.get("detail")}
                       for a in res["actions"]]).to_excel(xw, sheet_name="Actions", index=False)
         if res["breakdown"] is not None:
@@ -1203,7 +1204,6 @@ def build_summary(res, ctx):
               "data supplied.")
     else:
         s += " No significant issues were found in the data supplied."
-    s += f" Data confidence for this review is {confidence(cov, res)[0].lower()}."
     return s
 
 
@@ -1365,7 +1365,7 @@ def build_pdf(res, ctx, summary, params):
             ["Prepared by", ctx["prepared_by"] + (f", {ctx['company']}" if ctx.get("company") else "")]]
     if ctx.get("contact"):
         meta.append(["Contact", ctx["contact"]])
-    meta += [["Date", date.today().strftime("%d %b %Y")], ["Data confidence", f"{conf_label}. {confidence_reason(res)}"]]
+    meta += [["Date", date.today().strftime("%d %b %Y")]]
     mt = Table([[P(a, cell), P(b, cell)] for a, b in meta], colWidths=[3 * cm, 14 * cm])
     mt.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#dddddd")),
                             ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#efede8"))]))
@@ -1375,15 +1375,6 @@ def build_pdf(res, ctx, summary, params):
     for w in res.get("assumptions", []):
         if "lighting inputs imply" in w:
             S += [P("Check first: " + w)]
-    if cov["n_months"] < 12 or conf_label != "High":
-        cav = Table([[Paragraph(escape(
-            f"Read this first: this review rests on {cov['n_months']} billing month(s). Savings shown are an "
-            "indicative scenario, not verified savings, and the actions can overlap. "
-            f"Confidence: {conf_label}. {confidence_reason(res)}"), small)]], colWidths=[17 * cm])
-        cav.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#d9a400")),
-                                 ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fff8e5")),
-                                 ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
-        S += [Spacer(1, 5), cav]
 
     kp = [(f"{'Total current charges' if K.get('cost_basis') == 'gross' else 'Net bill amount'} ({cov['n_priced']} bill(s))", f"{cur} {t['spend']:,.0f}"),
           (f"Energy in those bills", f"{t['units']:,.0f} {unit}"),
@@ -1404,8 +1395,7 @@ def build_pdf(res, ctx, summary, params):
     _ud = res["usage"]["max_demand_kva"].dropna() if "max_demand_kva" in res["usage"].columns else []
     if "util" not in K and len(_ud):
         kp.append(("Highest recorded demand", f"{_ud.max():,.1f} {params.get('demand_unit') or 'kVA'}"))
-    kp.insert(0, ("Data confidence", conf_label))
-    kp.insert(1, ("Billing months reviewed", f"{cov['n_months']}"))
+    kp.insert(0, ("Billing months reviewed", f"{cov['n_months']}"))
     n_pad = (-len(kp)) % 3
     kp += [("", "")] * n_pad
     big = ParagraphStyle("big", parent=body, fontSize=13, leading=16, fontName="Times-Bold", textColor=NAVY)
@@ -1498,7 +1488,7 @@ def build_pdf(res, ctx, summary, params):
             pay = payback_text(a, c) if c > 0 else ("Covered by rebate" if g > 0 else "Pending quotation")
             facts = Table([[P(k, cell), P(v, cell)] for k, v in (
                 ("Estimated saving", fmt_saving(a, cur)), ("Implementation cost", cost_txt), ("Simple payback", pay),
-                ("Effort / basis", f"{a['effort']} / {evidence_label(a)}"), ("Action required", next_step(a["title"])))],
+                ("Basis", evidence_label(a)), ("Action required", next_step(a["title"])))],
                 colWidths=[3.8 * cm, 13.2 * cm])
             facts.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
                                        ("LINEABOVE", (0, 0), (-1, -1), 0.3, colors.HexColor("#bbbbbb")),
@@ -1556,7 +1546,7 @@ def build_pdf(res, ctx, summary, params):
     if any(not costs.get(a["title"]) for a in A):
         steps.append("Obtain quotes for the recommended actions so payback can be calculated.")
     steps.append("Reconcile the figures in the findings with the original bills and the "
-                 f"current {MK.get_market(params.get('market'))['tariff_doc']}, including any riders, before acting.")
+                 f"current {MK.get_market(params.get('market'))['tariff_doc']} before acting.")
     for sec_ in res.get("extra_sections") or []:
         blk = [Paragraph(escape(sec_["title"]), h2)] + [P(x) for x in sec_["paras"]]
         tb = sec_.get("table")
