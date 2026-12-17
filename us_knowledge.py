@@ -410,8 +410,17 @@ def us_actions(res, df, p, add):
         if rate > 0 and dunit == "kW" and req > 0:
             t = pf_table(pfd["max_demand_kva"], pfd["pf"], req, rate, pfd["month"])
             pen = float(t["penalty"].sum())
+            # when the bills print a power factor adjustment line, that billed amount is the penalty; the figure
+            # rebuilt from recorded demand is only used when no such line exists
+            pen_bill, n_bill = 0.0, 0
+            if "pf_adjustment" in d.columns:
+                _pa = d["pf_adjustment"].dropna()
+                pen_bill, n_bill = float(_pa.clip(lower=0).sum()), int(len(_pa))
+            from_bill = pen_bill > 0.5 and n_bill > 0
+            if from_bill:
+                pen = pen_bill
             if pen > 0.5:
-                annual = pen / len(t) * 12
+                annual = (pen / n_bill if from_bill else pen / len(t)) * 12
                 full = annual
                 rp = float(p.get("ratchet_pct") or 0) or inf["ratchet_pct"]
                 if rp > 0:       # the adjusted peak also sets the ratchet floor, so fixing PF lowers later bills too
@@ -424,19 +433,27 @@ def us_actions(res, df, p, add):
                 kvar = capacitor_kvar(float(w["max_demand_kva"]), float(w["pf"]), req)
                 A[:] = [a for a in A if not a["title"].startswith("Raise the power factor")]
                 res["kpi"]["kvar"], res["kpi"]["pf_pen"] = float(kvar), pen
+                if from_bill:
+                    res["kpi"]["pf_bill"] = pen_bill
                 add("Correct power factor to the utility's minimum (capacitor bank)",
                     f"Power factor was below {req:.2f} in {int((t['penalty'] > 0).sum())} of {len(t)} month(s), lowest "
-                    f"{low:.2f}. Billed demand was lifted by up to {float(t['extra_kw'].max()):.0f} kW, which cost about "
-                    f"{pen:,.0f} in the {len(t)} month(s) read. About {kvar:.0f} kVAr of capacitors would reach {req:.2f} at the "
-                    "worst month. The penalty is not printed as a separate line on the bill; it sits inside the demand charge."
+                    f"{low:.2f}. Billed demand was lifted by up to {float(t['extra_kw'].max()):.0f} kW, which "
+                    + (f"the bills charge as a separate power factor adjustment of {pen:,.0f} in the {n_bill} month(s) read."
+                       if from_bill else f"cost about {pen:,.0f} in the {len(t)} month(s) read.")
+                    + f" About {kvar:.0f} kVAr of capacitors would reach {req:.2f} at the worst month."
+                    + ("" if from_bill else " The penalty is not printed as a separate line on the bill; it sits inside the demand charge.")
                     + (f" Because the adjusted peak also sets the ratchet floor, the full effect on the year's bills is about "
                        f"{full:,.0f}." if full > annual + 1 else ""),
                     "Medium", "annual", annual, full,
                     f"if the same penalty continues; {src_txt}",
                     None,
                     f"Adjusted demand = recorded kW x {req:.2f} / power factor when the power factor is below {req:.2f} "
-                    f"({src_txt}). Adjustment cost = demand rate ({rate:g}) x (adjusted - recorded) summed over {len(t)} "
-                    f"month(s) and scaled to 12 = {annual:,.0f}."
+                    f"({src_txt}). "
+                    + (f"Adjustment cost = the power factor adjustment printed on the bills ({pen:,.0f} over {n_bill} month(s)) "
+                       f"scaled to 12 = {annual:,.0f}."
+                       if from_bill else
+                       f"Adjustment cost = demand rate ({rate:g}) x (adjusted - recorded) summed over {len(t)} "
+                       f"month(s) and scaled to 12 = {annual:,.0f}.")
                     + (f" The higher figure re-bills the same months with the power factor at {req:.2f} and the "
                        f"{rp:.0f}% ratchet, which no longer carries the inflated peak forward." if full > annual + 1 else ""),
                     "Confirm the sizing with a power analyser and decide static versus switched capacitors; do not "
