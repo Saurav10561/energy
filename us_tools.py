@@ -391,7 +391,14 @@ def bill_audit(df, items, pf_floor=0.90, tol_energy=0.05, tol_demand=0.03, tol_t
     rate = (d["energy_charge"] / d["kwh"].where(d["kwh"] > 0, d["units"])) if "energy_charge" in d.columns else None
     if rate is not None and rate.notna().sum() >= 2:
         pc = rate.pct_change()
+        printed = d["energy_rate"].astype(float) if "energy_rate" in d.columns else None
         for i in pc.index[pc.abs() > 0.15]:
+            if printed is not None:
+                j = d.index.get_loc(i)
+                if j > 0:
+                    a_, b_ = printed.iloc[j - 1], printed.iloc[j]
+                    if pd.notna(a_) and pd.notna(b_) and a_ > 0 and abs(b_ / a_ - 1) > 0.01:
+                        continue        # the printed energy rate itself changed: tariff change, already reported in the findings
             out.append(dict(level="INFO", month=d.loc[i, "month"],
                             msg=(f"Energy cost per kWh moved {pc[i]:+.0%} from the month before. Fuel adjustments, "
                                  "seasonal rates or tier boundaries are the usual causes.")))
@@ -553,6 +560,8 @@ def _pf_tail(res):
     """Say whether the bills carry the power factor penalty as its own line."""
     try:
         d_ = res.get("_df")
+        if d_ is None:
+            d_ = res.get("usage")
         if d_ is not None and "pf_adjustment" in d_.columns and float(d_["pf_adjustment"].fillna(0).clip(lower=0).sum()) > 0:
             return "The bills also show a separate power factor adjustment line; compare it with this table."
     except Exception:
@@ -592,7 +601,8 @@ def render_us_tools(res, cur="$", items=None, market="United States", area_unit=
         for f in fl:
             {"RED": st.error, "AMBER": st.warning, "INFO": st.info}[f["level"]](f"{f['month']}: {f['msg']}")
         shown = fl[:15]
-        keep("Bill audit", [f"{len(fl)} item(s) flagged for follow-up with the utility." if fl else
+        keep("Bill audit", [(f"{sum(1 for x in fl if x['level'] != 'INFO')} item(s) flagged for follow-up with the utility"
+                             + (f"; {sum(1 for x in fl if x['level'] == 'INFO')} further note(s) to confirm." if any(x['level'] == 'INFO' for x in fl) else ".")) if fl else
                             "No arithmetic inconsistencies were found in the bills supplied."] +
              [f"{f['month']}: {f['msg']}" for f in shown] +
              ([f"... and {len(fl) - len(shown)} more flag(s); see the Bill audit tool in the app."]
