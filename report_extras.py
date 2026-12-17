@@ -136,7 +136,9 @@ def sections(res, ctx, params, h2, body, cell):
     rows = [["Priority", "Action", "Type", "How to verify the saving"]]
     for i, a in enumerate(res["actions"], 1):
         t = a["title"].lower()
-        kind = "Capital" if a.get("cost") or any(w in t for w in ("solar", "led", "vfd", "motor")) else "To be confirmed"
+        typed = float((ctx.get("costs") or {}).get(a["title"]) or 0)          # the cost the preparer entered for this action
+        paid = (typed > 0 or bool(a.get("cost"))) and a.get("kind") == "annual"   # only actions with a quantified saving count as capital
+        kind = "Capital" if paid or any(w in t for w in ("solar", "led", "vfd", "motor")) else "To be confirmed"
         rows.append([i, a["title"], kind, _verify(a["title"])])
     S.append(table(rows, (1.7, 6, 2.8, 6.5)))
     S.append(P("Priority follows the order of the recommendations table. Agree the baseline period before any work.", body))
