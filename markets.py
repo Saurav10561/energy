@@ -52,11 +52,10 @@ LABELS_OTHER = {
 
 _DISC = ("This is a bill-based desk review and not a certified energy audit. Savings, emissions, solar and "
          "payback figures are indicative planning estimates built from the bills supplied and from factors the "
-         "preparer entered; they are not guarantees. Items marked 'Needs verification' are indicators, not "
+         "preparer entered; they are not guarantees. Items under 'Further observations' are indicators, not "
          "conclusions, and must be checked against the original bills, the current {tariff_doc} and, where "
-         "needed, {auditor} before any action{filing}. Values were read from the bills by software (and AI where "
-         "noted) and may contain errors, so they must be verified against the source bills before this review "
-         "is relied on.")
+         "needed, {auditor} before any action{filing}. Values were extracted from the bills and may contain "
+         "errors, so they must be checked against the source bills before this review is relied on.")
 
 MARKETS = {
     INDIA: dict(
