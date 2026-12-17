@@ -372,7 +372,7 @@ def _solar(res, df, p, tv, unit, spend_year, add):
         rider_txt = (f" + riders and surcharges ({_r(tv['rider'].mean())} per kWh, constant in every bill)"
                      if float(tv["rider"].mean()) > 0 else "")
         value_txt = (f"Value of a solar kWh: energy charge + fuel / purchased-power adjustment{rider_txt}, giving "
-                     f"{_r(tv['v_c'].min()) if _r(tv['v_c'].min()) == _r(tv['v_c'].max()) else _r(tv['v_c'].min()) + ' to ' + _r(tv['v_c'].max())} per kWh, plus sales tax of {_r(tv['tax'].mean())} "
+                     f"{_r(tv_now['v_c'].min()) if _r(tv_now['v_c'].min()) == _r(tv_now['v_c'].max()) else _r(tv_now['v_c'].min()) + ' to ' + _r(tv_now['v_c'].max())} per kWh, plus sales tax of {_r(tv['tax'].mean())} "
                      "per kWh avoided. Demand charges are not counted, because solar cannot be relied on to lower the "
                      "monthly peak.")
     if user_kwp:
@@ -754,7 +754,7 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"{light['saving'][1]:.0%}. That is {lo_u:,.0f} to {hi_u:,.0f} units a year. Start with the fittings that "
             "burn more than 10 hours a day.",
             "Low", "annual", lo_u * v, hi_u * v,
-            "assumes lighting uses 4% to 6% of units; count the fittings to firm this up" + suffix, None,
+            f"assumes lighting uses {light['share'][0]:.0%} to {light['share'][1]:.0%} of units; count the fittings to firm this up" + suffix, None,
             f"Units a year x lighting share x LED saving, each unit worth {_r(v)}.", "")
         made = True
     if factory and p.get("has_motors") == "Yes" and not has("vfd", "motor", "ie3", "drive"):
@@ -773,10 +773,10 @@ def _efficiency(res, df, p, tv, unit, add_):
         made = True
     if made:
         add("Sub-meter the biggest loads" if not factory else "Sub-meter the three biggest loads",
-            ("The estimates above rest on typical load shares. Fitting energy meters on the compressor room, the "
+            ("The estimates above rest on assumed load shares. Fitting energy meters on the compressor room, the "
              "main motor feeders and the lighting circuit for one month replaces those assumptions with measured "
              "numbers and shows which to do first.") if factory else
-            ("The lighting estimate rests on a typical load share. Fitting an energy meter on the lighting circuit "
+            ("The lighting estimate rests on an assumed load share. Fitting an energy meter on the lighting circuit "
              "and the largest equipment feeders for one month replaces that assumption with measured numbers."),
             "Low", "none", None, None, "enabler for the savings above; needs a quote for meters", None,
             "No saving is claimed for this action itself.", "")
