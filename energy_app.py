@@ -1,4 +1,3 @@
-
 import io
 import json
 import re
@@ -445,6 +444,7 @@ def analyze(df, p, temp_fn=None):
             F.append((OK, f"Power factor penalty charged: {'' if p.get('market', 'India') == 'India' else '$'}{pen:,.0f}. Raising the power factor "
                           "(for example with a capacitor bank) can reduce or remove it."))
         K["pf_pen"] = float(pen)
+        K["pf_bill"] = float(pen)      # the penalty printed on the bills; recommendations may not overwrite it
         if pen > 0:
             per_year = pen / len(items) * 12
             act("Raise the power factor (capacitor bank / APFC panel)",
@@ -1379,8 +1379,8 @@ def build_pdf(res, ctx, summary, params):
     kp = [(f"{'Total current charges' if K.get('cost_basis') == 'gross' else 'Net bill amount'} ({cov['n_priced']} bill(s))", f"{cur} {t['spend']:,.0f}"),
           (f"Energy in those bills", f"{t['units']:,.0f} {unit}"),
           (f"Average cost per {unit} (bill amount / units)", f"{cur} {rt(t['rate'])}"),
-          ("Power factor adjustment" if K.get("pf_required_inferred") else "Power factor penalty",
-           f"{cur} {K['pf_pen']:,.0f}" if "pf_pen" in K else "No line-item data"),
+          ("Power factor adjustment" if (K.get("pf_required_inferred") and "pf_bill" not in K) else "Power factor penalty",
+           f"{cur} {K['pf_bill']:,.0f}" if "pf_bill" in K else (f"{cur} {K['pf_pen']:,.0f}" if "pf_pen" in K else "No line-item data")),
           ("Demand used vs contract", f"{K['util']:.0f}% ({K['peak']:.1f} of {K['contract']:.1f})" if "util" in K else "No demand data"),
           ("Load factor on contract demand (bill basis)", f"{K['lf_bill']:.0f}%" if "lf_bill" in K else "No demand data")]
     if "tod_d_share" in K:
@@ -1512,7 +1512,8 @@ def build_pdf(res, ctx, summary, params):
         if inv_all:
             tc = sum(c for _, c in inv_all)          # every action with a cost, including enabling work such as sub-metering
             if inv:
-                lo_s, hi_s = sum(a["lo"] or 0 for a, _ in inv), sum(a["hi"] for a, _ in inv)
+                _tt = savings_totals([a for a, _ in inv])      # same overlap rules as the executive summary
+                lo_s, hi_s = sum(v[0] for v in _tt.values()), sum(v[1] for v in _tt.values())
                 sv = f"{cur} {hi_s:,.0f}" if abs(hi_s - lo_s) < 1 else f"{cur} {lo_s:,.0f} to {hi_s:,.0f}"
                 pb = f"{tc / hi_s * 12:.0f} months" if abs(hi_s - lo_s) < 1 or lo_s < 1 else \
                     f"{tc / hi_s * 12:.0f} to {tc / lo_s * 12:.0f} months"
@@ -1543,7 +1544,7 @@ def build_pdf(res, ctx, summary, params):
                      "demand, power factor and the time of day of the peak.")
     if gaps:
         steps.append("Collect: " + "; ".join(gaps) + ".")
-    if any(not costs.get(a["title"]) for a in A):
+    if any(not _cost(a)[0] for a in A):
         steps.append("Obtain quotes for the recommended actions so payback can be calculated.")
     steps.append("Reconcile the figures in the findings with the original bills and the "
                  f"current {MK.get_market(params.get('market'))['tariff_doc']} before acting.")
