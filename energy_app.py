@@ -496,14 +496,15 @@ def analyze(df, p, temp_fn=None):
         for _, r in rows.iterrows():
             billing = r["billed_demand"] if pd.notna(r["billed_demand"]) else \
                 max(r["max_demand_kva"], f_min * r["contracted_kva"])
-            exp = billing * p["demand_rate"]
+            drate = p["demand_rate"] if demand_user or pd.isna(r.get("demand_rate")) else float(r["demand_rate"])
+            exp = billing * drate
             if exp > 0 and abs(r["demand_charge"] - exp) > 0.03 * exp:
                 F.append((CHECK, f"Demand charge in {r['month']} was {r['demand_charge']:,.0f}, but "
-                                 f"{billing:.1f} billing demand at {p['demand_rate']:g} would be {exp:,.0f}."))
+                                 f"{billing:.1f} billing demand at {drate:g} would be {exp:,.0f}."))
                 if r["demand_charge"] > exp:
                     act(f"Ask the utility to correct the {r['month']} demand charge",
                         f"The demand charge was {r['demand_charge']:,.0f} but {billing:.1f} billing demand at "
-                        f"{p['demand_rate']:g} is {exp:,.0f}.",
+                        f"{drate:g} is {exp:,.0f}.",
                         OK, "Low", kind="oneoff", lo=float(r["demand_charge"] - exp), hi=float(r["demand_charge"] - exp),
                         note="one-off refund if the utility confirms the error (calculated from the bill)")
 
@@ -905,12 +906,12 @@ def confidence_reason(res):
 def evidence_label(a):
     """Bill-confirmed / Indicative estimate / Requires validation."""
     if a.get("basis") == "assumed":
-        return "Indicative estimate"
+        return "Preliminary estimate"
     if a["kind"] == "none":
-        return "Requires validation"
+        return "Pending site confirmation"
     if a["tag"] == OK:
-        return "Bill-confirmed"
-    return "Requires validation"
+        return "Per utility bills"
+    return "Pending site confirmation"
 
 
 def extend(res, df, p):
@@ -1480,7 +1481,7 @@ def build_pdf(res, ctx, summary, params):
                             pic(imgs["breakdown"], 13 * cm)])]
 
     S += [Paragraph("Analysis: detailed findings", h2)]
-    for tag, title in ((OK, "Confirmed from the bills"), (CHECK, "Needs verification before acting")):
+    for tag, title in ((OK, "Confirmed from the bills"), (CHECK, "Further observations")):
         items = [x for tg, x in res["findings"] if tg == tag]
         if items:
             S += [Paragraph(title, ParagraphStyle("h3", parent=body, fontName="Times-Bold", spaceBefore=4))]
@@ -1511,18 +1512,22 @@ def build_pdf(res, ctx, summary, params):
               P("Cost is the implementation estimate entered by the preparer. 'Quotation required' means an "
                 "implementation quotation is required. Payback is shown only where a cost and a defined annual "
                 "saving exist." + (" Where a rebate is shown, payback uses the cost after the rebate; confirm the rebate with the program before relying on it." if any(rebates.values()) else ""), small),
-              P("Evidence: Bill-confirmed = read from a bill or calculated from clearly identified bill fields. "
-                "Indicative estimate = uses assumed inputs such as typical load shares, assumed shifts or "
-                "extrapolation from limited data. Requires validation = cannot be confirmed without further "
+              P("Basis: Per utility bills = read from a bill or calculated from clearly identified bill fields. "
+                "Preliminary estimate = uses assumed inputs such as stated load shares, assumed shifts or "
+                "extrapolation from limited data. Pending site confirmation = cannot be confirmed without further "
                 "records, measurements or tariff interpretation.", small)]
-        inv = [(a, _cost(a)[2]) for a in A]
-        inv = [(a, c) for a, c in inv if c > 0 and a["kind"] == "annual" and a["hi"]]
-        if inv:
-            tc = sum(c for _, c in inv)
-            lo_s, hi_s = sum(a["lo"] or 0 for a, _ in inv), sum(a["hi"] for a, _ in inv)
-            sv = f"{cur} {hi_s:,.0f}" if abs(hi_s - lo_s) < 1 else f"{cur} {lo_s:,.0f} to {hi_s:,.0f}"
-            pb = f"{tc / hi_s * 12:.0f} months" if abs(hi_s - lo_s) < 1 or lo_s < 1 else \
-                f"{tc / hi_s * 12:.0f} to {tc / lo_s * 12:.0f} months"
+        inv_all = [(a, _cost(a)[2]) for a in A]
+        inv_all = [(a, c) for a, c in inv_all if c > 0]
+        inv = [(a, c) for a, c in inv_all if a["kind"] == "annual" and a["hi"]]
+        if inv_all:
+            tc = sum(c for _, c in inv_all)          # every action with a cost, including enabling work such as sub-metering
+            if inv:
+                lo_s, hi_s = sum(a["lo"] or 0 for a, _ in inv), sum(a["hi"] for a, _ in inv)
+                sv = f"{cur} {hi_s:,.0f}" if abs(hi_s - lo_s) < 1 else f"{cur} {lo_s:,.0f} to {hi_s:,.0f}"
+                pb = f"{tc / hi_s * 12:.0f} months" if abs(hi_s - lo_s) < 1 or lo_s < 1 else \
+                    f"{tc / hi_s * 12:.0f} to {tc / lo_s * 12:.0f} months"
+            else:
+                sv, pb = "Not quantified", "Not applicable"
             it = [[Paragraph(h, cellb) for h in ("Investment summary (actions with a cost entered)", "")],
                   [P("Total estimated investment" + (" (after rebates)" if any(rebates.values()) else ""), cell), P(f"{cur} {tc:,.0f}", cell)],
                   [P("Combined annual saving (estimate)", cell), P(sv, cell)],
@@ -1550,8 +1555,8 @@ def build_pdf(res, ctx, summary, params):
         steps.append("Collect: " + "; ".join(gaps) + ".")
     if any(not costs.get(a["title"]) for a in A):
         steps.append("Obtain quotes for the recommended actions so payback can be calculated.")
-    steps.append("Check every item marked 'Needs verification' against the original bill and the "
-                 f"current {MK.get_market(params.get('market'))['tariff_doc']} before acting.")
+    steps.append("Reconcile the figures in the findings with the original bills and the "
+                 f"current {MK.get_market(params.get('market'))['tariff_doc']}, including any riders, before acting.")
     for sec_ in res.get("extra_sections") or []:
         blk = [Paragraph(escape(sec_["title"]), h2)] + [P(x) for x in sec_["paras"]]
         tb = sec_.get("table")
@@ -2155,6 +2160,8 @@ def show_audit(df):
             "Site photos and attachments", type=["png", "jpg", "jpeg", "pdf", "csv", "xlsx"],
             accept_multiple_files=True, key="site_files") or []]
 
+    facility["home_in_report"] = st.checkbox("Include the home sections in the report (home audits only)", value=False,
+                                             key="fac_home_in_report")
     facility["home_precheck"] = st.session_state.get("home_precheck")
     facility["rvalue_gap"] = st.session_state.get("rvalue_gap")
     facility["home_plan"] = st.session_state.get("home_plan")
