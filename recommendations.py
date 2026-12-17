@@ -50,6 +50,7 @@ OFFHOURS_AVOIDABLE = (0.10, 0.30)   # assumed share of off-hours (night / Sunday
 # typical shares for factories; shown to the client as assumptions and replaced by sub-metering
 AIR = dict(share=(0.12, 0.18), leak=0.25, fix=(0.60, 0.80))
 LIGHT = dict(share=(0.04, 0.06), saving=(0.40, 0.60))
+LIGHT_COMM = dict(share=(0.10, 0.20), saving=(0.40, 0.60))   # offices and other commercial sites: assumed range, replaced by sub-metering
 MOTOR = dict(share=(0.15, 0.25), saving=(0.15, 0.25))
 
 _FAILED = {}               # (lat, lon) -> (time of last failed solar-data call, error text)
@@ -326,8 +327,18 @@ def _solar(res, df, p, tv, unit, spend_year, add):
     else:
         f = 1.0
     per = lambda vc, tax: f * vc + tax
-    p_mid, p_lo, p_hi = (per(tv["v_c"].mean(), tv["tax"].mean()), per(tv["v_c"].min(), tv["tax"].min()),
-                         per(tv["v_c"].max(), tv["tax"].max()))
+    tv_now = tv                      # value units at the tariff now in force: start after the latest step change in the rate
+    try:
+        _v = tv["v_c"].to_numpy(dtype=float)
+        _start = 0
+        for _i in range(1, len(_v)):
+            if _v[_i - 1] > 0 and abs(_v[_i] / _v[_i - 1] - 1) > 0.10:
+                _start = _i
+        tv_now = tv.iloc[_start:] if len(tv) - _start >= 1 else tv
+    except Exception:
+        tv_now = tv
+    p_mid, p_lo, p_hi = (per(tv_now["v_c"].mean(), tv_now["tax"].mean()), per(tv_now["v_c"].min(), tv_now["tax"].min()),
+                         per(tv_now["v_c"].max(), tv_now["tax"].max()))
     mid, lo, hi = used_y * p_mid, GEN_HAIRCUT * used_y * p_lo, used_y * p_hi
 
     mk = MK.get_market(p.get("market"))
@@ -704,6 +715,7 @@ def _efficiency(res, df, p, tv, unit, add_):
         return
     v = float(tv["v_avg"].mean())
     factory = MK.is_factory(p.get("site_type"))
+    light = LIGHT if factory else LIGHT_COMM
     entered = ""
     m = p.get("measures")
     if m is not None and len(m):
@@ -734,12 +746,12 @@ def _efficiency(res, df, p, tv, unit, add_):
             f"{AIR['fix'][1]:.0%} recoverable, each unit worth {_r(v)}.", "")
         made = True
     if not has("led", "light"):
-        lo_u, hi_u = band(LIGHT["share"], LIGHT["saving"])
+        lo_u, hi_u = band(light["share"], light["saving"])
         add("Replace old lighting with LED and add controls",
-            f"Lighting is typically {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%} of a site's units (check "
+            f"Lighting is typically {light['share'][0]:.0%} to {light['share'][1]:.0%} of a site's units (check "
             "the actual share by counting fittings), and LED "
-            f"fittings with daylight and occupancy controls cut that by {LIGHT['saving'][0]:.0%} to "
-            f"{LIGHT['saving'][1]:.0%}. That is {lo_u:,.0f} to {hi_u:,.0f} units a year. Start with the fittings that "
+            f"fittings with daylight and occupancy controls cut that by {light['saving'][0]:.0%} to "
+            f"{light['saving'][1]:.0%}. That is {lo_u:,.0f} to {hi_u:,.0f} units a year. Start with the fittings that "
             "burn more than 10 hours a day.",
             "Low", "annual", lo_u * v, hi_u * v,
             "assumes lighting uses 4% to 6% of units; count the fittings to firm this up" + suffix, None,
@@ -769,9 +781,9 @@ def _efficiency(res, df, p, tv, unit, add_):
             "Low", "none", None, None, "enabler for the savings above; needs a quote for meters", None,
             "No saving is claimed for this action itself.", "")
         res.setdefault("assumptions", []).append(
-            f"Efficiency measures use generic industrial load shares, not validated for this market or building type (compressed air {AIR['share'][0]:.0%} to {AIR['share'][1]:.0%}, "
-            f"lighting {LIGHT['share'][0]:.0%} to {LIGHT['share'][1]:.0%}, fans, pumps and blowers {MOTOR['share'][0]:.0%} to "
-            f"{MOTOR['share'][1]:.0%} of units) and are not measured; each unit saved is valued at {_r(v)}, the all-in "
+            "Efficiency measures use assumed shares of site use (" + (f"compressed air {AIR['share'][0]:.0%} to {AIR['share'][1]:.0%}, " if factory else "")
+            + f"lighting {light['share'][0]:.0%} to {light['share'][1]:.0%}, fans, pumps and blowers {MOTOR['share'][0]:.0%} to "
+            f"{MOTOR['share'][1]:.0%} of units) that have not been measured on this site; each unit saved is valued at {_r(v)}, the all-in "
             "price of an average-hour unit on the bills" + (f", less the {_r(tv['rebate'].max())} consumption rebate a saved unit would lose" if "rebate" in tv.columns and tv["rebate"].max() > 0 else "")
             + (f". Yearly units are scaled up from {ann_n} month(s)" if ann_n < 12 else "")
             + (f". Plant load is {scale:.2f} x the billed units because the site's own solar supplies part of it" if scale > 1 else "")
